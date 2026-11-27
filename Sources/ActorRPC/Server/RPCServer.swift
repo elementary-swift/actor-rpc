@@ -3,7 +3,7 @@
 public import Distributed
 import NewCodable
 
-/// Hosts services and answers calls to them. Plug ``respond(to:body:_:)`` into any HTTP server.
+/// Hosts services and answers calls to them. Plug ``respond(to:body:sender:)`` into any HTTP server.
 ///
 /// ```swift
 /// var server = RPCServer(basePath: "/rpc")
@@ -26,13 +26,20 @@ public struct RPCServer: Sendable {
     private let system = RPCActorSystem(transport: nil)
     private var services: [RPCActorID: Service] = [:]
     let basePath: String
-    private let onError: @Sendable (any Error) -> Void
+    let heartbeat: Duration?
+    let onError: @Sendable (any Error) -> Void
 
     /// - Parameters:
     ///   - basePath: Where the host mounts ActorRPC, e.g. `/rpc`. No trailing slash.
+    ///   - heartbeat: How often an idle stream sends an empty line, so proxies keep it open. `nil` sends none.
     ///   - onError: Sees every error whose details a call hides from its caller.
-    public init(basePath: String = "", onError: @escaping @Sendable (any Error) -> Void = { _ in }) {
+    public init(
+        basePath: String = "",
+        heartbeat: Duration? = .seconds(15),
+        onError: @escaping @Sendable (any Error) -> Void = { _ in }
+    ) {
         self.basePath = basePath
+        self.heartbeat = heartbeat
         self.onError = onError
     }
 
@@ -57,22 +64,52 @@ public struct RPCServer: Sendable {
     }
 
     /// Runs a call and lends its result to `reply` as JSON, or as no bytes for `Void`.
-    public func handle<Reply>(
+    ///
+    /// A method that returns an ``RPCStream`` fails with ``RPCError/Code/unimplemented``.
+    public nonisolated(nonsending) func handle<Reply>(
         _ call: RPCCall,
         reply: (Span<UInt8>) -> Reply
     ) async throws(RPCError) -> Reply {
+        switch try await execute(call) {
+        case .value(let result): return reply(result.span)
+        case .void: return reply(Span())
+        case .stream: throw .unexpectedStream
+        case .failure(let error): throw error
+        }
+    }
+
+    /// Runs a call that returns an ``RPCStream`` up to its stream, which runs in a task of its own.
+    ///
+    /// Throws ``RPCError`` when the call fails; the reader throws it when the stream fails.
+    func stream(_ call: RPCCall) async throws(RPCError) -> any RPCStreamReader {
+        switch try await execute(call) {
+        case .stream(let stream):
+            return PushedStreamReader { [onError] write in
+                do {
+                    try await stream.run(write)
+                } catch {
+                    throw RPCError(reporting: error, to: onError)
+                }
+            }
+        case .value: throw .notAStream
+        case .void: throw .notAStream
+        case .failure(let error): throw error
+        }
+    }
+
+    /// Runs a call up to its result. A stream is returned before it runs.
+    nonisolated(nonsending) func execute(_ call: RPCCall) async throws(RPCError) -> RPCResultHandler.Outcome {
         switch services[call.actorID] {
-        case .perCall(let make): try await run(call, on: make(system), reply: reply)
-        case .shared(let actor): try await run(call, on: actor, reply: reply)
+        case .perCall(let make): try await run(call, on: make(system))
+        case .shared(let actor): try await run(call, on: actor)
         case nil: throw .unknownActor(call.actorID)
         }
     }
 
-    private func run<Act: DistributedActor, Reply>(
+    private nonisolated(nonsending) func run<Act: DistributedActor>(
         _ call: RPCCall,
-        on actor: Act,
-        reply: (Span<UInt8>) -> Reply
-    ) async throws(RPCError) -> Reply {
+        on actor: Act
+    ) async throws(RPCError) -> RPCResultHandler.Outcome {
         let handler = RPCResultHandler(onError: onError)
         do {
             var decoder = try RPCInvocationDecoder(call, actorType: Act.self)
@@ -85,10 +122,9 @@ public struct RPCServer: Sendable {
         } catch {
             handler.fail(with: error)
         }
-        switch handler.outcome {
-        case .value(let result): return reply(result.span)
-        case .void: return reply(Span())
+        switch handler.takeOutcome() {
         case .failure(let error): throw error
+        case let outcome: return outcome
         }
     }
 }
@@ -111,8 +147,12 @@ private func runtimeName(_ target: UTF8Span) -> String {
 private struct InProcessTransport: RPCTransport {
     let server: RPCServer
 
-    func send(_ call: sending RPCCall, reply: (Span<UInt8>) -> Void) async throws {
+    nonisolated(nonsending) func send(_ call: sending RPCCall, reply: (Span<UInt8>) -> Void) async throws {
         try await server.handle(call, reply: reply)
+    }
+
+    nonisolated(nonsending) func stream(_ call: sending RPCCall) async throws -> any RPCStreamReader {
+        try await server.stream(call)
     }
 }
 

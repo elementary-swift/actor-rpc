@@ -4,7 +4,8 @@ public import NewCodable
 public struct RPCInvocationEncoder: DistributedTargetInvocationEncoder {
     public typealias SerializationRequirement = JSONCodable
 
-    private var body: [UInt8] = [.openBracket]
+    /// The recorded arguments as a JSON array.
+    private(set) var body: [UInt8] = [.openBracket]
     private var substitutions = 0
 
     init() {}
@@ -34,11 +35,5 @@ public struct RPCInvocationEncoder: DistributedTargetInvocationEncoder {
 
     public mutating func doneRecording() throws {
         body.append(.closeBracket)
-    }
-
-    /// The recorded arguments as a JSON array.
-    var arguments: Span<UInt8> {
-        @_lifetime(borrow self)
-        get { body.span }
     }
 }

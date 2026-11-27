@@ -121,13 +121,14 @@ private struct Loopback: RPCTransport {
     let server: RPCServer
     var note: String?
 
-    func send(_ call: sending RPCCall, reply: (Span<UInt8>) -> Void) async throws {
+    nonisolated(nonsending) func send(_ call: sending RPCCall, reply: (Span<UInt8>) -> Void) async throws {
         try await CallNote.$current.withValue(note) {
             try await server.handle(call, reply: reply)
         }
     }
 }
 
+/// Answers with the server's buffered `respond`.
 private final class HTTPLoopback: RPCHTTPExecutor {
     let server: RPCServer
     let requests = Mutex<[HTTPRequest]>([])
@@ -136,13 +137,10 @@ private final class HTTPLoopback: RPCHTTPExecutor {
         self.server = server
     }
 
-    func execute<Response>(
-        _ request: HTTPRequest,
-        body: Span<UInt8>,
-        response: (HTTPResponse, Span<UInt8>) -> Response
-    ) async -> Response {
+    func perform(_ request: HTTPRequest, body: Span<UInt8>) async throws -> RPCHTTPResponse<ChunkReader> {
         requests.withLock { $0.append(request) }
-        return await server.respond(to: request, body: body, response)
+        let (head, body) = await server.respond(to: request, body: body) { ($0, Array(copying: $1)) }
+        return RPCHTTPResponse(head: head, body: ChunkReader([body]))
     }
 }
 
@@ -158,26 +156,13 @@ private struct RecordedCall {
 private actor Recorder: RPCTransport {
     private(set) var calls: [RecordedCall] = []
 
-    nonisolated func send(_ call: sending RPCCall, reply: (Span<UInt8>) -> Void) async {
+    nonisolated(nonsending) func send(_ call: sending RPCCall, reply: (Span<UInt8>) -> Void) async {
         await record(RecordedCall(actorID: call.actorID, target: String(copying: call.target), body: Array(copying: call.body)))
         reply(Array(#""reply""#.utf8).span)
     }
 
     private func record(_ call: RecordedCall) {
         calls.append(call)
-    }
-}
-
-private struct StaticHTTPExecutor: RPCHTTPExecutor {
-    var status: HTTPResponse.Status
-    var body: String
-
-    func execute<Response>(
-        _ request: HTTPRequest,
-        body _: Span<UInt8>,
-        response: (HTTPResponse, Span<UInt8>) -> Response
-    ) -> Response {
-        response(HTTPResponse(status: status), body.utf8Span.span)
     }
 }
 
@@ -511,13 +496,5 @@ func serviceNameMustBeURLSafe(name: String) {
 extension Result {
     fileprivate var failure: Failure? {
         if case .failure(let failure) = self { failure } else { nil }
-    }
-}
-
-extension [UInt8] {
-    fileprivate init(copying bytes: Span<UInt8>) {
-        self.init(capacity: bytes.count) { output in
-            for index in bytes.indices { output.append(bytes[index]) }
-        }
     }
 }

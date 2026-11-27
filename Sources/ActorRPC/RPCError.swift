@@ -37,6 +37,8 @@ public struct RPCError: RPCErrorConvertible, Hashable, CustomStringConvertible {
         /// The service has no such method, e.g. because client and server were built from different code.
         public static let unimplemented = Self(rawValue: "unimplemented")
         public static let unavailable = Self(rawValue: "unavailable")
+        /// The caller stopped waiting, e.g. by cancelling the task that iterates an ``RPCStream``.
+        public static let cancelled = Self(rawValue: "cancelled")
         public static let internalError = Self(rawValue: "internal_error")
         /// The transport reported a failure that names no code.
         public static let unknown = Self(rawValue: "unknown")
@@ -71,4 +73,8 @@ extension RPCError {
     static let malformedResponse = Self(.internalError, "The response does not decode as the return type.")
     static let missingReply = Self(.internalError, "The transport finished the call without a reply.")
     static let opaque = Self(.internalError, "Internal error.")
+    static let cancelled = Self(.cancelled, "The call was cancelled.")
+    static let streamingUnsupported = Self(.unimplemented, "The transport cannot stream.")
+    static let notAStream = Self(.unimplemented, "The method does not return a stream.")
+    static let unexpectedStream = Self(.unimplemented, "The method returns a stream; call it through a streaming transport.")
 }

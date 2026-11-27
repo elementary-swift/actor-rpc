@@ -1,6 +1,6 @@
-# ActorRPC - Protocols as APIs
+# ActorRPC - Distributed actors over HTTP
 
-Client-server communication over HTTP, built on Swift's [distributed actors](https://developer.apple.com/documentation/distributed). Write a protocol, implement it on the server, call it from the client. No schema, no codegen.
+Define your API as a Swift protocol, implement it as a [distributed actor](https://developer.apple.com/documentation/distributed) on the server, and call it from any client. No schema, no codegen.
 
 Works with Embedded Swift in the browser!
 
@@ -46,6 +46,34 @@ let deepThought = RPCClient(transport: transport).resolve($DeepThought.self)
 let answer = try await deepThought.answer(to: "Life, the Universe and Everything") // 42
 ```
 
+## Streams
+
+A method that returns an `RPCStream` sends its values one by one, as they come:
+
+```swift
+@Resolvable
+public protocol Ticker: RPCService {
+    distributed func ticks() async throws -> RPCStream<Int>
+}
+
+distributed actor TickerActor: Ticker {
+    distributed func ticks() -> RPCStream<Int> {
+        RPCStream { write in
+            for tick in 1... {
+                try await write(tick)
+                try await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+}
+
+for try await tick in try await ticker.ticks() { print(tick) }
+```
+
+Over HTTP the values arrive as newline-delimited JSON, with a heartbeat line while the stream is idle. Cancelling the iterating task cancels the call on the server; a client that disappears is noticed within a heartbeat or two. A dropped connection fails the stream with `RPCError.Code.unavailable`. See [Examples/LiveStreams](Examples/LiveStreams).
+
+The body reader and writer follow the caller-owned shapes of [async streaming](https://github.com/apple/swift-async-algorithms), and the response sender follows the [Swift HTTP API proposal](https://github.com/apple/swift-http-api-proposal). The executor returns its response instead of lending it, so a stream is read value by value in the iterating task.
+
 ## Setup
 
 The browser sends calls with `fetch`, from `ActorRPCFetch`:
@@ -64,4 +92,12 @@ server.serve(perCall: DeepThoughtActor.init)
 let response = await server.respond(to: request, body: body) { response, body in
     // Build your framework's response from `response` and `body`.
 }
+```
+
+That buffers the whole response, which suits hosts like API Gateway. A host that can stream writes the body once the head is out:
+
+```swift
+let response = await server.response(to: request, body: body)
+// Send `response.head`, then:
+try await response.body.write(into: &writer) // an RPCBodyWriter over your framework's writer
 ```

@@ -63,6 +63,26 @@ public final class RPCActorSystem: DistributedActorSystem, Sendable {
         return result
     }
 
+    /// Picked over ``remoteCall(on:target:invocation:throwing:returning:)`` for a method that returns
+    /// a stream, which makes the call once it is iterated.
+    public func remoteCall<Act: DistributedActor, Err: Error, Element: JSONCodable>(
+        on actor: Act,
+        target: RemoteCallTarget,
+        invocation: inout RPCInvocationEncoder,
+        throwing: Err.Type,
+        returning: RPCStream<Element>.Type
+    ) async throws -> RPCStream<Element> where Act.ID == ActorID {
+        guard let transport else { throw RPCError.unknownActor(actor.id) }
+        return RPCStream(
+            remote: RemoteStreamCall(
+                transport: transport,
+                actorID: actor.id,
+                target: try await target.withName { Array(copying: $0.span) },
+                body: invocation.body
+            )
+        )
+    }
+
     public func remoteCallVoid<Act: DistributedActor, Err: Error>(
         on actor: Act,
         target: RemoteCallTarget,
@@ -81,21 +101,28 @@ public final class RPCActorSystem: DistributedActorSystem, Sendable {
     ) async throws -> Reply {
         // A server never resolves a remote actor, so it never gets here.
         guard let transport else { throw RPCError.unknownActor(actorID) }
-        // Drops the `$e` or `$s` prefix; see `RPCCall.target`.
-        #if hasFeature(Embedded)
-        // A mangled name is ASCII, so it is valid UTF-8 without checking.
-        let name = unsafe UTF8Span(unchecked: Span(viewing: target.identifier).extracting(droppingFirst: 2))
-        #else
-        let identifier = target.identifier
-        let name = try UTF8Span(validating: identifier.utf8Span.span.extracting(droppingFirst: 2))
-        #endif
         // Embedded can't specialize a generic method called through `any RPCTransport`, so the
         // transport's reply returns nothing and the result comes out here.
         var result: Reply?
-        try await transport.send(RPCCall(actorID: actorID, target: name, body: invocation.arguments)) {
-            result = reply($0)
+        try await target.withName { name in
+            try await transport.send(RPCCall(actorID: actorID, target: name, body: invocation.body.span)) {
+                result = reply($0)
+            }
         }
         guard let result else { throw RPCError.missingReply }
         return result
+    }
+}
+
+extension RemoteCallTarget {
+    /// Lends its name without the `$e` or `$s` prefix to `body`; see ``RPCCall/target``.
+    func withName<Return>(_ body: (sending UTF8Span) async throws -> Return) async throws -> Return {
+        #if hasFeature(Embedded)
+        // A mangled name is ASCII, so it is valid UTF-8 without checking.
+        try await body(unsafe UTF8Span(unchecked: Span(viewing: identifier).extracting(droppingFirst: 2)))
+        #else
+        let identifier = identifier
+        return try await body(UTF8Span(validating: identifier.utf8Span.span.extracting(droppingFirst: 2)))
+        #endif
     }
 }

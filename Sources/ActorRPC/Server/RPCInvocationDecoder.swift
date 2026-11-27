@@ -52,6 +52,8 @@ public final class RPCResultHandler: DistributedTargetInvocationResultHandler {
         // TODO: GrowableEncodingBytes is likely to leave NewCodable; switch to whatever owns the bytes then.
         case value(GrowableEncodingBytes)
         case void
+        /// The method returned an ``RPCStream``, which runs once the server sends it.
+        case stream(any RPCStreamProducer)
         case failure(RPCError)
     }
 
@@ -63,6 +65,12 @@ public final class RPCResultHandler: DistributedTargetInvocationResultHandler {
     }
 
     public func onReturn<Success: JSONCodable>(value: Success) async throws {
+        #if !hasFeature(Embedded)
+        if let stream = value as? any RPCStreamProducer {
+            outcome = .stream(stream)
+            return
+        }
+        #endif
         outcome = .value(try NewJSONEncoder().encode(value))
     }
 
@@ -81,17 +89,14 @@ public final class RPCResultHandler: DistributedTargetInvocationResultHandler {
     }
 
     func fail(with error: any Error) {
-        switch error {
-        case let error as any RPCErrorConvertible:
-            outcome = .failure(error.rpcError)
-        case let error as ExecuteDistributedTargetError:
-            // The runtime's message names its internals, so only `onError` sees it.
-            onError(error)
-            outcome = .failure(error.errorCode == .targetAccessorNotFound ? .unknownMethod : .mismatchedCall)
-        default:
-            onError(error)
-            outcome = .failure(.opaque)
-        }
+        outcome = .failure(RPCError(reporting: error, to: onError))
+    }
+
+    /// Hands out the outcome, leaving a failure in its place.
+    func takeOutcome() -> Outcome {
+        var outcome = Outcome.failure(.opaque)
+        swap(&outcome, &self.outcome)
+        return outcome
     }
     #endif
 }
@@ -115,10 +120,22 @@ private func isStubMethod(_ target: Span<UInt8>) -> Bool {
     return position < target.count && target[position] == UInt8(ascii: "$")
 }
 
-extension [UInt8] {
-    fileprivate init(copying bytes: Span<UInt8>) {
-        self.init(capacity: bytes.count) { output in
-            for index in bytes.indices { output.append(bytes[index]) }
+extension RPCError {
+    /// What the caller sees of an error a call failed with. Errors that aren't meant for the
+    /// caller go to `onError`, and the caller sees ``opaque``.
+    init(reporting error: any Error, to onError: (any Error) -> Void) {
+        switch error {
+        case let error as any RPCErrorConvertible:
+            self = error.rpcError
+        case is CancellationError:
+            self = .cancelled
+        case let error as ExecuteDistributedTargetError:
+            // The runtime's message names its internals, so only `onError` sees it.
+            onError(error)
+            self = error.errorCode == .targetAccessorNotFound ? .unknownMethod : .mismatchedCall
+        default:
+            onError(error)
+            self = .opaque
         }
     }
 }

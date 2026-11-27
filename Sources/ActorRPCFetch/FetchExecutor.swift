@@ -2,7 +2,9 @@ public import ActorRPC
 public import HTTPTypes
 import JavaScriptKit
 
-/// Sends requests with the browser's `fetch`.
+/// Sends requests with the browser's `fetch`, and reads responses as they arrive.
+///
+/// Cancelling the task that waits for a response or reads its body aborts its request.
 ///
 /// ```swift
 /// let transport = RPCHTTPTransport(
@@ -18,22 +20,79 @@ public struct FetchExecutor: RPCHTTPExecutor {
         self.origin = origin
     }
 
-    public func execute<Response>(
+    public nonisolated(nonsending) func perform(
         _ request: HTTPRequest,
-        body: Span<UInt8>,
-        response: (HTTPResponse, Span<UInt8>) -> Response
-    ) async throws -> Response {
+        body: Span<UInt8>
+    ) async throws -> RPCHTTPResponse<BodyReader> {
         let headers = try Headers()
         for field in request.headerFields {
             try headers.append(field.name.rawName, field.value)
         }
-        let fetched = try await fetch(
-            origin + (request.path ?? ""),
-            RequestInit(method: request.method.rawValue, headers: headers, body: JSTypedArray(copying: body))
+        let abort = Abort(controller: try AbortController())
+        let options = RequestInit(
+            method: request.method.rawValue,
+            headers: headers,
+            body: JSTypedArray(copying: body),
+            signal: try abort.controller.signal
         )
+        let fetched = try await abort.onCancel { try await fetch(origin + (request.path ?? ""), options) }
         let head = HTTPResponse(status: HTTPResponse.Status(code: try fetched.status))
-        // JavaScriptKit copies the bytes into a buffer that lives as long as the closure.
-        return try await fetched.bytes().withUnsafeBytes { response(head, $0.span) }
+        // Embedded Swift releases a temporary before a call on it, so the stream is held.
+        let stream = try fetched.body
+        let reader = try withExtendedLifetime(stream) { try stream?.getReader() }
+        return RPCHTTPResponse(head: head, body: BodyReader(reader: reader, abort: abort))
+    }
+
+    /// Reads a response body as `fetch` receives it. Releasing it before the body ends aborts the request.
+    public struct BodyReader: RPCBodyReader, ~Copyable {
+        /// `nil` for a response without a body.
+        let reader: ReadableStreamDefaultReader?
+        let abort: Abort
+        var ended = false
+
+        public nonisolated(nonsending) mutating func read(into buffer: inout [UInt8]) async throws -> HTTPFields?? {
+            // `fetch` never shows trailers.
+            guard let reader else {
+                ended = true
+                return .some(nil)
+            }
+            let result = try await abort.onCancel { try await reader.read() }
+            if result.done {
+                ended = true
+                return .some(nil)
+            }
+            guard let value = result.value else { return nil }
+            let count = value.length
+            buffer.append(addingCapacity: count) { output in
+                unsafe output.withUnsafeMutableBufferPointer { bytes, initialized in
+                    unsafe value.copyMemory(to: bytes.extracting(..<count))
+                    initialized = count
+                }
+            }
+            return nil
+        }
+
+        deinit {
+            if !ended { try? abort.controller.abort() }
+        }
+    }
+}
+
+/// The page runs on one thread, so the controller is only ever used from it.
+struct Abort: @unchecked Sendable {
+    let controller: AbortController
+
+    /// Runs `operation`, and aborts the request if the task is cancelled meanwhile.
+    nonisolated(nonsending) func onCancel<Return>(_ operation: () async throws -> Return) async throws -> Return {
+        do {
+            return try await withTaskCancellationHandler(operation: operation) {
+                try? controller.abort()
+            }
+        } catch let error as JSException {
+            // Aborting rejects whatever was waiting with an `AbortError`.
+            if Task.isCancelled { throw CancellationError() }
+            throw error
+        }
     }
 }
 
@@ -41,6 +100,12 @@ public struct FetchExecutor: RPCHTTPExecutor {
     var method: String
     var headers: Headers
     var body: JSTypedArray<UInt8>
+    var signal: AbortSignal
+}
+
+@JS struct ReadResult {
+    var done: Bool
+    var value: JSTypedArray<UInt8>?
 }
 
 @JSClass(from: .global)
@@ -50,9 +115,29 @@ struct Headers {
 }
 
 @JSClass(from: .global)
+struct AbortController {
+    @JSFunction init() throws(JSException)
+    @JSGetter var signal: AbortSignal
+    @JSFunction func abort() throws(JSException)
+}
+
+@JSClass(from: .global)
+struct AbortSignal {}
+
+@JSClass(from: .global)
 struct Response {
     @JSGetter var status: Int
-    @JSFunction func bytes() async throws(JSException) -> JSTypedArray<UInt8>
+    @JSGetter var body: ReadableStream?
+}
+
+@JSClass(from: .global)
+struct ReadableStream {
+    @JSFunction func getReader() throws(JSException) -> ReadableStreamDefaultReader
+}
+
+@JSClass(from: .global)
+struct ReadableStreamDefaultReader {
+    @JSFunction func read() async throws(JSException) -> ReadResult
 }
 
 @JSFunction(from: .global)
