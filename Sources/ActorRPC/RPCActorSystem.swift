@@ -64,7 +64,7 @@ public final class RPCActorSystem: DistributedActorSystem, Sendable {
     }
 
     /// Picked over ``remoteCall(on:target:invocation:throwing:returning:)`` for a method that returns
-    /// a stream, which makes the call once it is iterated.
+    /// a stream: makes the call, and returns once the server has started the stream.
     public func remoteCall<Act: DistributedActor, Err: Error, Element: JSONCodable>(
         on actor: Act,
         target: RemoteCallTarget,
@@ -73,14 +73,10 @@ public final class RPCActorSystem: DistributedActorSystem, Sendable {
         returning: RPCStream<Element>.Type
     ) async throws -> RPCStream<Element> where Act.ID == ActorID {
         guard let transport else { throw RPCError.unknownActor(actor.id) }
-        return RPCStream(
-            remote: RemoteStreamCall(
-                transport: transport,
-                actorID: actor.id,
-                target: try await target.withName { Array(copying: $0.span) },
-                body: invocation.body
-            )
-        )
+        let reader = try await target.withName { name in
+            try await transport.stream(RPCCall(actorID: actor.id, target: name, body: invocation.body.span))
+        }
+        return RPCStream(reading: reader)
     }
 
     public func remoteCallVoid<Act: DistributedActor, Err: Error>(
@@ -116,7 +112,7 @@ public final class RPCActorSystem: DistributedActorSystem, Sendable {
 
 extension RemoteCallTarget {
     /// Lends its name without the `$e` or `$s` prefix to `body`; see ``RPCCall/target``.
-    func withName<Return>(_ body: (sending UTF8Span) async throws -> Return) async throws -> Return {
+    func withName<Return: ~Copyable>(_ body: (sending UTF8Span) async throws -> sending Return) async throws -> sending Return {
         #if hasFeature(Embedded)
         // A mangled name is ASCII, so it is valid UTF-8 without checking.
         try await body(unsafe UTF8Span(unchecked: Span(viewing: identifier).extracting(droppingFirst: 2)))

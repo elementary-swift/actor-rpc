@@ -19,10 +19,7 @@ private func live() -> any Live {
 }
 
 @Test func countdownRefusesAnEndlessWait() async throws {
-    let countdown = try await live().countdown(from: 1000)
-    await #expect(throws: RPCError.self) {
-        for try await _ in countdown {}
-    }
+    await #expect(throws: RPCError.self) { _ = try await live().countdown(from: 1000) }
 }
 
 @Test func everyListenerSeesEveryClick() async throws {

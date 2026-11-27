@@ -9,7 +9,7 @@ public protocol RPCHTTPExecutor: Sendable {
     /// `request` has no scheme or authority; the executor sends it to its server. `body` is
     /// borrowed. Cancelling the task that waits for the head or reads the body aborts the request,
     /// as does releasing the reader before the body ends.
-    nonisolated(nonsending) func perform(_ request: HTTPRequest, body: Span<UInt8>) async throws -> RPCHTTPResponse<Reader>
+    func perform(_ request: HTTPRequest, body: Span<UInt8>) async throws -> RPCHTTPResponse<Reader>
 }
 
 /// A response head and the reader for its body.
@@ -28,7 +28,7 @@ public struct RPCHTTPResponse<Reader: RPCBodyReader & ~Copyable>: ~Copyable {
 public protocol RPCBodyReader: ~Copyable {
     /// Appends the next chunk to `buffer`. Returns `nil` while more may follow; once the body ends,
     /// returns its trailer fields, if there are any. Reading past the end is an error.
-    nonisolated(nonsending) mutating func read(into buffer: inout [UInt8]) async throws -> HTTPFields??
+    mutating func read(into buffer: inout [UInt8]) async throws -> HTTPFields??
 }
 
 /// Delivers calls over HTTP: `POST <basePath>/<serviceName>/<target>`, with the JSON array of the
@@ -62,7 +62,7 @@ public struct RPCHTTPTransport<Executor: RPCHTTPExecutor>: RPCTransport {
         self.options = options
     }
 
-    public nonisolated(nonsending) func send(_ call: sending RPCCall, reply: (Span<UInt8>) -> Void) async throws {
+    public func send(_ call: sending RPCCall, reply: (Span<UInt8>) -> Void) async throws {
         let request = try await request(for: call, accepting: "application/json")
         let response = try await executor.perform(request, body: call.body)
         let status = response.head.status
@@ -72,7 +72,7 @@ public struct RPCHTTPTransport<Executor: RPCHTTPExecutor>: RPCTransport {
         reply(bytes.span)
     }
 
-    public nonisolated(nonsending) func stream(_ call: sending RPCCall) async throws -> any RPCStreamReader {
+    public func stream(_ call: sending RPCCall) async throws -> sending any RPCStreamReader & ~Copyable {
         let request = try await request(for: call, accepting: NDJSON.contentType)
         let response = try await executor.perform(request, body: call.body)
         let status = response.head.status
@@ -104,7 +104,7 @@ public struct RPCHTTPTransport<Executor: RPCHTTPExecutor>: RPCTransport {
 
 extension RPCBodyReader where Self: ~Copyable {
     /// Reads the rest of the body.
-    nonisolated(nonsending) mutating func collect() async throws -> [UInt8] {
+    mutating func collect() async throws -> [UInt8] {
         var bytes: [UInt8] = []
         while try await read(into: &bytes) == nil {}
         return bytes
@@ -112,7 +112,7 @@ extension RPCBodyReader where Self: ~Copyable {
 }
 
 /// Reads a stream's values from its lines as the body arrives.
-private final class LineReader<Body: RPCBodyReader & ~Copyable>: RPCStreamReader {
+private struct LineReader<Body: RPCBodyReader & ~Copyable>: RPCStreamReader, ~Copyable {
     private var body: Body
     private var lines = NDJSON.Lines()
     private var bodyEnded = false
@@ -121,7 +121,7 @@ private final class LineReader<Body: RPCBodyReader & ~Copyable>: RPCStreamReader
         self.body = body
     }
 
-    nonisolated(nonsending) func next(_ element: (Span<UInt8>) throws -> Void) async throws -> Bool {
+    mutating func next(_ element: (Span<UInt8>) throws -> Void) async throws -> Bool {
         while true {
             // Whether more follow, or `nil` for a skipped line.
             while let more = try lines.next({ line -> Bool? in
@@ -145,7 +145,7 @@ private final class LineReader<Body: RPCBodyReader & ~Copyable>: RPCStreamReader
     }
 
     /// Reads past the end line, so the request completes rather than being aborted.
-    private nonisolated(nonsending) func readToEnd() async throws {
+    private mutating func readToEnd() async throws {
         var rest: [UInt8] = []
         while !bodyEnded {
             rest.removeAll(keepingCapacity: true)

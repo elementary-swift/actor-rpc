@@ -8,16 +8,16 @@ public protocol RPCResponseSender: ~Copyable {
     associatedtype Writer: RPCBodyWriter, ~Copyable
 
     /// Sends the response head. The writer must be finished, or the response is aborted.
-    consuming func send(_ response: HTTPResponse) async throws -> Writer
+    @concurrent consuming func send(_ response: HTTPResponse) async throws -> Writer
 }
 
 /// Writes a body chunk by chunk, like `CallerAsyncWriter` of the Swift async streaming proposal.
 public protocol RPCBodyWriter: ~Copyable {
     /// Writes `bytes`, waiting until the connection takes them. Throws once the client is gone.
-    mutating func write(_ bytes: Span<UInt8>) async throws
+    @concurrent mutating func write(_ bytes: Span<UInt8>) async throws
 
     /// Ends the body, with the trailer fields, if any.
-    consuming func finish(trailer: HTTPFields?) async throws
+    @concurrent consuming func finish(trailer: HTTPFields?) async throws
 }
 
 #endif

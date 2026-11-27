@@ -7,7 +7,7 @@ extension RPCServer {
     /// Answers a `POST` to `<basePath>/<serviceName>/<target>` through `sender`, like ``response(to:body:)``.
     ///
     /// Throws what `sender` or its writer throws, e.g. once the client is gone, which stops a stream.
-    public func respond<Sender: RPCResponseSender & ~Copyable>(
+    @concurrent public func respond<Sender: RPCResponseSender & ~Copyable>(
         to request: HTTPRequest,
         body: Span<UInt8>,
         sender: consuming Sender
@@ -60,7 +60,7 @@ extension RPCServer {
         }
 
         /// A stream runs while it is written, and stops when a write throws.
-        public func write<Writer: RPCBodyWriter & ~Copyable>(into writer: inout Writer) async throws {
+        @concurrent public func write<Writer: RPCBodyWriter & ~Copyable>(into writer: inout Writer) async throws {
             switch source {
             case .bytes(let bytes) where bytes.isEmpty: break
             case .bytes(let bytes): try await writer.write(bytes.span)
@@ -74,7 +74,7 @@ extension RPCServer {
     ///
     /// Answers like ``response(to:body:)``, except that a stream answers once it ends, without
     /// heartbeats, so a stream that never ends never answers. Both bodies are borrowed.
-    public func respond<Response>(
+    @concurrent public func respond<Response>(
         to request: HTTPRequest,
         body: Span<UInt8>,
         _ makeResponse: (HTTPResponse, Span<UInt8>) -> Response
@@ -119,7 +119,7 @@ extension RPCServer {
     }
 
     /// Writes a stream's lines into `writer` as its values come.
-    fileprivate func write<Writer: RPCBodyWriter & ~Copyable>(
+    @concurrent fileprivate func write<Writer: RPCBodyWriter & ~Copyable>(
         _ stream: any RPCStreamProducer,
         into writer: inout Writer
     ) async throws {

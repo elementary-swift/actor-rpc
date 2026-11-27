@@ -90,14 +90,13 @@ private struct CountdownView {
     private func begin() {
         task = Task {
             note = "Streaming…"
-            // Getting the stream only fails without a transport; iterating it fails with an `RPCError`.
-            if let numbers = try? await live.countdown(from: start) {
-                do throws(RPCError) {
-                    for try await number in numbers { value = number }
-                    note = "Done. The server ended the stream."
-                } catch {
-                    note = error.message
-                }
+            do {
+                for try await number in try await live.countdown(from: start) { value = number }
+                note = "Done. The server ended the stream."
+            } catch let error as RPCError {
+                note = error.message
+            } catch {
+                note = "The call failed."
             }
             task = nil
         }

@@ -121,7 +121,7 @@ private struct Loopback: RPCTransport {
     let server: RPCServer
     var note: String?
 
-    nonisolated(nonsending) func send(_ call: sending RPCCall, reply: (Span<UInt8>) -> Void) async throws {
+    func send(_ call: sending RPCCall, reply: (Span<UInt8>) -> Void) async throws {
         try await CallNote.$current.withValue(note) {
             try await server.handle(call, reply: reply)
         }
@@ -156,7 +156,7 @@ private struct RecordedCall {
 private actor Recorder: RPCTransport {
     private(set) var calls: [RecordedCall] = []
 
-    nonisolated(nonsending) func send(_ call: sending RPCCall, reply: (Span<UInt8>) -> Void) async {
+    nonisolated func send(_ call: sending RPCCall, reply: (Span<UInt8>) -> Void) async {
         await record(RecordedCall(actorID: call.actorID, target: String(copying: call.target), body: Array(copying: call.body)))
         reply(Array(#""reply""#.utf8).span)
     }

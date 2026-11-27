@@ -191,17 +191,18 @@ func streamRoundTripsOverHTTP(chunkSize: Int?) async throws {
 }
 
 @Test func errorBeforeTheStreamKeepsItsStatus() async throws {
-    let refuse = try await sent { _ = try await collect($0.refuse()) }
+    let refuse = try await sent { _ = try await $0.refuse() }
     let sender = try await respond(to: refuse)
     #expect(sender.head?.status == .forbidden)
     #expect(sender.text == #"{"code":"permission_denied","message":"Not yours."}"#)
 
-    let stream = try await httpStreams(StreamingLoopback(server: streamServer())).refuse()
-    await #expect(throws: RPCError(.permissionDenied, "Not yours.")) { _ = try await collect(stream) }
+    await #expect(throws: RPCError(.permissionDenied, "Not yours.")) {
+        _ = try await httpStreams(StreamingLoopback(server: streamServer())).refuse()
+    }
 }
 
 @Test func errorMidStreamIsTheLastLine() async throws {
-    let fail = try await sent { _ = try await collect($0.fail(after: 1)) }
+    let fail = try await sent { _ = try await $0.fail(after: 1) }
     let sender = try await respond(to: fail)
     #expect(sender.head?.status == .ok)
     #expect(sender.head?.headerFields[.contentType] == "application/x-ndjson")
@@ -218,13 +219,13 @@ func streamRoundTripsOverHTTP(chunkSize: Int?) async throws {
 }
 
 @Test func streamEndsWithAnEndLine() async throws {
-    let count = try await sent { _ = try await collect($0.count(to: 2)) }
+    let count = try await sent { _ = try await $0.count(to: 2) }
     let sender = try await respond(to: count)
     #expect(sender.text == "{\"v\":1}\n{\"v\":2}\n{\"end\":true}\n")
 }
 
 @Test func heartbeatsGoOutWhileTheStreamWaits() async throws {
-    let slow = try await sent { _ = try await collect($0.slow()) }
+    let slow = try await sent { _ = try await $0.slow() }
     let sender = try await respond(to: slow, server: streamServer(heartbeat: .milliseconds(10)))
     #expect(sender.text.hasPrefix("{\"v\":1}\n\n"))
     #expect(sender.text.hasSuffix("{\"v\":2}\n{\"end\":true}\n"))
@@ -234,7 +235,7 @@ func streamRoundTripsOverHTTP(chunkSize: Int?) async throws {
 }
 
 @Test func bufferedRespondSendsTheWholeStream() async throws {
-    let count = try await sent { _ = try await collect($0.count(to: 2)) }
+    let count = try await sent { _ = try await $0.count(to: 2) }
     let (head, text) = await streamServer().respond(to: count.request, body: count.body.span) {
         ($0, String(decoding: Array(copying: $1), as: UTF8.self))
     }

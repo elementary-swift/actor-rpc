@@ -66,7 +66,7 @@ public struct RPCServer: Sendable {
     /// Runs a call and lends its result to `reply` as JSON, or as no bytes for `Void`.
     ///
     /// A method that returns an ``RPCStream`` fails with ``RPCError/Code/unimplemented``.
-    public nonisolated(nonsending) func handle<Reply>(
+    public func handle<Reply>(
         _ call: RPCCall,
         reply: (Span<UInt8>) -> Reply
     ) async throws(RPCError) -> Reply {
@@ -81,7 +81,7 @@ public struct RPCServer: Sendable {
     /// Runs a call that returns an ``RPCStream`` up to its stream, which runs in a task of its own.
     ///
     /// Throws ``RPCError`` when the call fails; the reader throws it when the stream fails.
-    func stream(_ call: RPCCall) async throws(RPCError) -> any RPCStreamReader {
+    func stream(_ call: RPCCall) async throws(RPCError) -> sending any RPCStreamReader & ~Copyable {
         switch try await execute(call) {
         case .stream(let stream):
             return PushedStreamReader { [onError] write in
@@ -98,7 +98,7 @@ public struct RPCServer: Sendable {
     }
 
     /// Runs a call up to its result. A stream is returned before it runs.
-    nonisolated(nonsending) func execute(_ call: RPCCall) async throws(RPCError) -> RPCResultHandler.Outcome {
+    func execute(_ call: RPCCall) async throws(RPCError) -> RPCResultHandler.Outcome {
         switch services[call.actorID] {
         case .perCall(let make): try await run(call, on: make(system))
         case .shared(let actor): try await run(call, on: actor)
@@ -106,7 +106,7 @@ public struct RPCServer: Sendable {
         }
     }
 
-    private nonisolated(nonsending) func run<Act: DistributedActor>(
+    private func run<Act: DistributedActor>(
         _ call: RPCCall,
         on actor: Act
     ) async throws(RPCError) -> RPCResultHandler.Outcome {
@@ -147,11 +147,11 @@ private func runtimeName(_ target: UTF8Span) -> String {
 private struct InProcessTransport: RPCTransport {
     let server: RPCServer
 
-    nonisolated(nonsending) func send(_ call: sending RPCCall, reply: (Span<UInt8>) -> Void) async throws {
+    func send(_ call: sending RPCCall, reply: (Span<UInt8>) -> Void) async throws {
         try await server.handle(call, reply: reply)
     }
 
-    nonisolated(nonsending) func stream(_ call: sending RPCCall) async throws -> any RPCStreamReader {
+    func stream(_ call: sending RPCCall) async throws -> sending any RPCStreamReader & ~Copyable {
         try await server.stream(call)
     }
 }

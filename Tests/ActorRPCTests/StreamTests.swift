@@ -129,15 +129,15 @@ func collect<Element>(_ stream: RPCStream<Element>) async throws(RPCError) -> [E
     #expect(try await collect(streams().nothing()).isEmpty)
 }
 
-@Test func eachIterationMakesItsOwnCall() async throws {
-    let stream = try await streams().count(to: 2)
-    #expect(try await collect(stream) == [1, 2])
-    #expect(try await collect(stream) == [1, 2])
+@Test func errorBeforeTheStreamIsThrownByTheCall() async throws {
+    await #expect(throws: RPCError(.permissionDenied, "Not yours.")) { _ = try await streams().refuse() }
 }
 
-@Test func errorBeforeTheStreamArrivesOnIteration() async throws {
-    let stream = try await streams().refuse()
-    await #expect(throws: RPCError(.permissionDenied, "Not yours.")) { _ = try await collect(stream) }
+@Test func droppingAnUnreadStreamStopsTheProducer() async throws {
+    let (stopped, continuation) = AsyncStream<Void>.makeStream()
+    _ = try await streams(stopped: continuation).endless()
+    var iterator = stopped.makeAsyncIterator()
+    await iterator.next()
 }
 
 @Test func errorMidStreamEndsItAfterTheValuesBefore() async throws {
@@ -198,13 +198,13 @@ func collect<Element>(_ stream: RPCStream<Element>) async throws(RPCError) -> [E
     server.serve(perCall: { StreamActor(actorSystem: $0) })
     final class Capture: RPCTransport {
         let recorded = Mutex<(RPCActorID, [UInt8])?>(nil)
-        nonisolated(nonsending) func send(_ call: sending RPCCall, reply: (Span<UInt8>) -> Void) async throws {}
-        func stream(_ call: sending RPCCall) async throws -> any RPCStreamReader {
+        func send(_ call: sending RPCCall, reply: (Span<UInt8>) -> Void) async throws {}
+        func stream(_ call: sending RPCCall) async throws -> sending any RPCStreamReader & ~Copyable {
             recorded.withLock { $0 = (call.actorID, Array(copying: call.target.span)) }
             return Ended()
         }
     }
-    final class Ended: RPCStreamReader {
+    struct Ended: RPCStreamReader {
         func next(_ element: (Span<UInt8>) throws -> Void) async throws -> Bool { false }
     }
     let capture = Capture()
