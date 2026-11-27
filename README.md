@@ -70,7 +70,7 @@ distributed actor TickerActor: Ticker {
 for try await tick in try await ticker.ticks() { print(tick) }
 ```
 
-Over HTTP the values arrive as newline-delimited JSON, with a heartbeat line while the stream is idle. Cancelling the iterating task cancels the call on the server; a client that disappears is noticed within a heartbeat or two. A dropped connection fails the stream with `RPCError.Code.unavailable`. See [Examples/LiveStreams](Examples/LiveStreams).
+Over HTTP the values arrive as [JSON Lines](https://jsonlines.org), with a heartbeat line while the stream is idle. Cancelling the iterating task cancels the call on the server; a client that disappears is noticed within a heartbeat or two. A dropped connection fails the stream with `RPCError.Code.unavailable`. See [Examples/LiveStreams](Examples/LiveStreams).
 
 The body reader and writer follow the caller-owned shapes of [async streaming](https://github.com/apple/swift-async-algorithms), and the response sender follows the [Swift HTTP API proposal](https://github.com/apple/swift-http-api-proposal). The executor returns its response instead of lending it, so a stream is read value by value in the iterating task.
 

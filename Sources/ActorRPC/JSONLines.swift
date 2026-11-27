@@ -1,13 +1,15 @@
-/// How an ``RPCStream`` travels over HTTP: one JSON object per line.
+/// How an ``RPCStream`` travels over HTTP, as [JSON Lines](https://jsonlines.org): one JSON object
+/// per line, each ended by `\n`.
 ///
 /// - `{"v":<value>}`: the next value
 /// - `{"end":true}`: the stream ended; without it, a body that stops means the connection broke
 /// - `{"e":{"code":…,"message":…}}`: the stream failed
-/// - an empty line: a heartbeat that keeps idle connections open
+/// - `{}`: a heartbeat that keeps idle connections open
 ///
 /// Lines of other shapes are skipped, so later versions can add their own.
-enum NDJSON {
-    static let contentType = "application/x-ndjson"
+enum JSONLines {
+    /// The type JSON Lines suggests; not yet registered.
+    static let contentType = "application/jsonl"
 
     enum Frame {
         /// The value's bytes within the line.
@@ -52,7 +54,7 @@ enum NDJSON {
         line.append(.newline)
     }
 
-    static let heartbeat: [UInt8] = [.newline]
+    static let heartbeat = Array("{}\n".utf8)
 
     private static let elementPrefix = Array(#"{"v":"#.utf8)
     private static let endPrefix = Array(#"{"end":"#.utf8)

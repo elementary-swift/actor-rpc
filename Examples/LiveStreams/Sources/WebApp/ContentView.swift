@@ -190,7 +190,7 @@ private struct IntroView {
             Paragraph {
                 "Distributed methods that return an "
                 Code(text: "RPCStream")
-                ". The server sends values as newline-delimited JSON as they come, and this Embedded Swift page reads them with "
+                ". The server sends values as JSON Lines as they come, and this Embedded Swift page reads them with "
                 Code(text: "fetch")
                 "."
             }

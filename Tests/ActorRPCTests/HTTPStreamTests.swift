@@ -179,7 +179,7 @@ func streamRoundTripsOverHTTP(chunkSize: Int?) async throws {
     let executor = StreamingLoopback(server: streamServer(), chunkSize: chunkSize)
     #expect(try await collect(httpStreams(executor).count(to: 5)) == [1, 2, 3, 4, 5])
     let request = try #require(executor.requests.withLock { $0.first })
-    #expect(request.headerFields[.accept] == "application/x-ndjson")
+    #expect(request.headerFields[.accept] == "application/jsonl")
 }
 
 @Test func emptyStreamRoundTripsOverHTTP() async throws {
@@ -205,7 +205,7 @@ func streamRoundTripsOverHTTP(chunkSize: Int?) async throws {
     let fail = try await sent { _ = try await $0.fail(after: 1) }
     let sender = try await respond(to: fail)
     #expect(sender.head?.status == .ok)
-    #expect(sender.head?.headerFields[.contentType] == "application/x-ndjson")
+    #expect(sender.head?.headerFields[.contentType] == "application/jsonl")
     #expect(sender.text == "{\"v\":0}\n{\"e\":{\"code\":\"failed_precondition\",\"message\":\"Refused.\"}}\n")
     #expect(sender.finished)
 
@@ -227,7 +227,7 @@ func streamRoundTripsOverHTTP(chunkSize: Int?) async throws {
 @Test func heartbeatsGoOutWhileTheStreamWaits() async throws {
     let slow = try await sent { _ = try await $0.slow() }
     let sender = try await respond(to: slow, server: streamServer(heartbeat: .milliseconds(10)))
-    #expect(sender.text.hasPrefix("{\"v\":1}\n\n"))
+    #expect(sender.text.hasPrefix("{\"v\":1}\n{}\n"))
     #expect(sender.text.hasSuffix("{\"v\":2}\n{\"end\":true}\n"))
 
     let executor = StreamingLoopback(server: streamServer(heartbeat: .milliseconds(10)), chunkSize: 2)
@@ -256,7 +256,7 @@ func streamRoundTripsOverHTTP(chunkSize: Int?) async throws {
 }
 
 @Test func unknownLinesAreSkipped() async throws {
-    let future = StaticHTTPExecutor(status: .ok, body: "{\"v\":1}\n\r\n{\"later\":1}\n{\"v\":2}\r\n{\"end\":true}\n")
+    let future = StaticHTTPExecutor(status: .ok, body: "{\"v\":1}\n{}\r\n{\"later\":1}\n{\"v\":2}\r\n{\"end\":true}\n")
     #expect(try await collect(httpStreams(future).count(to: 2)) == [1, 2])
 }
 

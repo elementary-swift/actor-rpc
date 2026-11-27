@@ -31,7 +31,7 @@ public struct RPCServer: Sendable {
 
     /// - Parameters:
     ///   - basePath: Where the host mounts ActorRPC, e.g. `/rpc`. No trailing slash.
-    ///   - heartbeat: How often an idle stream sends an empty line, so proxies keep it open. `nil` sends none.
+    ///   - heartbeat: How often an idle stream sends a `{}` line, so proxies keep it open. `nil` sends none.
     ///   - onError: Sees every error whose details a call hides from its caller.
     public init(
         basePath: String = "",

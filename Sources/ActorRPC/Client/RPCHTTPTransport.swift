@@ -34,7 +34,7 @@ public protocol RPCBodyReader: ~Copyable {
 /// Delivers calls over HTTP: `POST <basePath>/<serviceName>/<target>`, with the JSON array of the
 /// arguments as the body.
 ///
-/// A call that returns an ``RPCStream`` gets its values as newline-delimited JSON.
+/// A call that returns an ``RPCStream`` gets its values as JSON Lines.
 ///
 /// A failed response throws ``RPCError``; whatever the executor throws, e.g. when the server is
 /// unreachable, is rethrown as is.
@@ -73,7 +73,7 @@ public struct RPCHTTPTransport<Executor: RPCHTTPExecutor>: RPCTransport {
     }
 
     public func stream(_ call: sending RPCCall) async throws -> sending any RPCStreamReader & ~Copyable {
-        let request = try await request(for: call, accepting: NDJSON.contentType)
+        let request = try await request(for: call, accepting: JSONLines.contentType)
         let response = try await executor.perform(request, body: call.body)
         let status = response.head.status
         var body = response.body
@@ -114,7 +114,7 @@ extension RPCBodyReader where Self: ~Copyable {
 /// Reads a stream's values from its lines as the body arrives.
 private struct LineReader<Body: RPCBodyReader & ~Copyable>: RPCStreamReader, ~Copyable {
     private var body: Body
-    private var lines = NDJSON.Lines()
+    private var lines = JSONLines.Lines()
     private var bodyEnded = false
 
     init(body: consuming Body) {
@@ -125,7 +125,7 @@ private struct LineReader<Body: RPCBodyReader & ~Copyable>: RPCStreamReader, ~Co
         while true {
             // Whether more follow, or `nil` for a skipped line.
             while let more = try lines.next({ line -> Bool? in
-                switch NDJSON.frame(line) {
+                switch JSONLines.frame(line) {
                 case .element(let value):
                     try element(line.extracting(value))
                     return true

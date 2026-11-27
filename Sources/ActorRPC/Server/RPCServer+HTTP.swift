@@ -22,8 +22,8 @@ extension RPCServer {
     /// they write the body.
     ///
     /// - A result is `200` with JSON, or `204` for `Void`.
-    /// - An ``RPCStream`` is `200` with newline-delimited JSON, written as the values come, with a
-    ///   heartbeat line while none do.
+    /// - An ``RPCStream`` is `200` with JSON Lines, written as the values come, with a heartbeat
+    ///   line while none do.
     /// - A failure is JSON of its `code` and `message`, with the status that fits the code.
     ///
     /// The request must be `application/json`, which a page on another origin can only send if the
@@ -136,7 +136,7 @@ extension RPCServer {
                 while (try? await Task.sleep(for: heartbeat)) != nil { lines.pulse() }
             }
             while let line = try await lines.take() {
-                try await writer.write((line.isEmpty ? NDJSON.heartbeat : line).span)
+                try await writer.write((line.isEmpty ? JSONLines.heartbeat : line).span)
             }
             group.cancelAll()
         }
@@ -149,7 +149,7 @@ extension RPCServer {
         var lineFailed = false
         do {
             try await stream.run { value in
-                NDJSON.element(value, into: &buffer)
+                JSONLines.element(value, into: &buffer)
                 do {
                     try await line(buffer.span)
                 } catch {
@@ -157,9 +157,9 @@ extension RPCServer {
                     throw error
                 }
             }
-            NDJSON.end(into: &buffer)
+            JSONLines.end(into: &buffer)
         } catch where !lineFailed {
-            NDJSON.failure(RPCError(reporting: error, to: onError), into: &buffer)
+            JSONLines.failure(RPCError(reporting: error, to: onError), into: &buffer)
         }
         try await line(buffer.span)
     }
@@ -181,7 +181,7 @@ extension HTTPResponse {
     fileprivate static let noContent = Self(status: .noContent)
     fileprivate static let stream = Self(
         status: .ok,
-        headerFields: [.contentType: NDJSON.contentType, .cacheControl: "no-store"]
+        headerFields: [.contentType: JSONLines.contentType, .cacheControl: "no-store"]
     )
 
     fileprivate static func failure(_ status: Status) -> Self {
