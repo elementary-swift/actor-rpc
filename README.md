@@ -89,15 +89,7 @@ var server = RPCServer(basePath: "/rpc")
 server.serve(perCall: DeepThoughtActor.init)
 
 // In your handler for POST /rpc/*:
-let response = await server.respond(to: request, body: body) { response, body in
-    // Build your framework's response from `response` and `body`.
-}
-```
-
-That buffers the whole response, which suits hosts like API Gateway. A host that can stream writes the body once the head is out:
-
-```swift
 let response = await server.response(to: request, body: body)
-// Send `response.head`, then:
-try await response.body.write(into: &writer) // an RPCBodyWriter over your framework's writer
+// Answer with `response.head`, then write the body into your framework's:
+try await response.body.write { bytes in try await writer.write(bytes) }
 ```

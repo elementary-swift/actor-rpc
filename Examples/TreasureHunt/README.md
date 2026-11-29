@@ -63,7 +63,7 @@ If SAM can't find Docker, set `DOCKER_HOST=unix://$HOME/.docker/run/docker.sock`
 
 ## Deploy
 
-Live at https://treasure-hunt.examples.elementary.codes, deployed by [CI](../../.github/workflows/deploy.yml) on every push to `main`: one SAM stack with the Lambda behind an HTTP API, and the page in S3, both served through CloudFront with `/rpc/*` routed to the API.
+Live at https://treasure-hunt.examples.elementary.codes, deployed by [CI](../../.github/workflows/deploy.yml) on every push to `main`: one SAM stack with the Lambda behind a REST API that streams its responses, and the page in S3, both served through CloudFront with `/rpc/*` routed to the API.
 
 To your own account:
 

@@ -192,26 +192,3 @@ func collect<Element>(_ stream: RPCStream<Element>) async throws(RPCError) -> [E
     #expect(try await first.next() == 1)
     #expect(try await second.next() == 1)
 }
-
-@Test func unaryHandleRefusesAStream() async throws {
-    var server = RPCServer()
-    server.serve(perCall: { StreamActor(actorSystem: $0) })
-    final class Capture: RPCTransport {
-        let recorded = Mutex<(RPCActorID, [UInt8])?>(nil)
-        func send(_ call: sending RPCCall, reply: (Span<UInt8>) -> Void) async throws {}
-        func stream(_ call: sending RPCCall) async throws -> sending any RPCStreamReader & ~Copyable {
-            recorded.withLock { $0 = (call.actorID, Array(copying: call.target.span)) }
-            return Ended()
-        }
-    }
-    struct Ended: RPCStreamReader {
-        func next(_ element: (Span<UInt8>) throws -> Void) async throws -> Bool { false }
-    }
-    let capture = Capture()
-    _ = try await collect(RPCClient(transport: capture).resolve($Streams.self).count(to: 1))
-    let (actorID, target) = try #require(capture.recorded.withLock { $0 })
-    let body = Array("[1]".utf8)
-    await #expect(throws: RPCError.unexpectedStream) {
-        try await server.handle(RPCCall(actorID: actorID, target: UTF8Span(validating: target.span), body: body.span)) { _ in }
-    }
-}

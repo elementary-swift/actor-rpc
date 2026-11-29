@@ -1,3 +1,5 @@
+import NewCodable
+
 /// How an ``RPCStream`` travels over HTTP, as [JSON Lines](https://jsonlines.org): one JSON object
 /// per line, each ended by `\n`.
 ///
@@ -49,7 +51,8 @@ enum JSONLines {
     static func failure(_ error: RPCError, into line: inout [UInt8]) {
         line.removeAll(keepingCapacity: true)
         line.append(contentsOf: failurePrefix)
-        error.withJSON { line.append(copying: $0) }
+        let json = error.json
+        line.append(copying: json.span)
         line.append(.closeBrace)
         line.append(.newline)
     }

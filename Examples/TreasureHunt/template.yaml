@@ -39,20 +39,58 @@ Resources:
           LOG_LEVEL: info
       Events:
         Rpc:
-          Type: HttpApi
+          Type: Api
           Properties:
-            ApiId: !Ref RpcApi
+            RestApiId: !Ref RpcRestApi
             Path: /rpc/{proxy+}
             Method: POST
-            PayloadFormatVersion: "2.0"
 
-  # Public demo: cap the request rate, which also caps the bill.
-  RpcApi:
-    Type: AWS::Serverless::HttpApi
+  # A REST API, as an HTTP API can't stream responses. Public demo: cap the request rate, which
+  # also caps the bill.
+  RpcRestApi:
+    Type: AWS::Serverless::Api
     Properties:
-      DefaultRouteSettings:
-        ThrottlingRateLimit: 20
-        ThrottlingBurstLimit: 50
+      StageName: live
+      OpenApiVersion: "3.0.1"
+      EndpointConfiguration:
+        Type: REGIONAL
+      MethodSettings:
+        - ResourcePath: "/*"
+          HttpMethod: "*"
+          ThrottlingRateLimit: 20
+          ThrottlingBurstLimit: 50
+      DefinitionBody:
+        openapi: "3.0.1"
+        info:
+          title: !Sub "${AWS::StackName}-rpc"
+          version: "1.0"
+        paths:
+          /rpc/{proxy+}:
+            post:
+              x-amazon-apigateway-integration:
+                type: aws_proxy
+                httpMethod: POST
+                uri: !Sub "arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2021-11-15/functions/${TreasureHuntFunction.Arn}/response-streaming-invocations"
+                responseTransferMode: STREAM
+                timeoutInMillis: 10000
+                credentials: !GetAtt RpcApiInvokeRole.Arn
+
+  RpcApiInvokeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: apigateway.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InvokeWithResponseStream
+          PolicyDocument:
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeWithResponseStream
+                Resource: !GetAtt TreasureHuntFunction.Arn
 
   SiteBucket:
     Type: AWS::S3::Bucket
@@ -110,7 +148,8 @@ Resources:
             S3OriginConfig:
               OriginAccessIdentity: ""
           - Id: rpc
-            DomainName: !Sub "${RpcApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}"
+            DomainName: !Sub "${RpcRestApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}"
+            OriginPath: /live
             CustomOriginConfig:
               OriginProtocolPolicy: https-only
               OriginSSLProtocols:

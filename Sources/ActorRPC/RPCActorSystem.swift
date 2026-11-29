@@ -65,7 +65,7 @@ public final class RPCActorSystem: DistributedActorSystem, Sendable {
 
     /// Picked over ``remoteCall(on:target:invocation:throwing:returning:)`` for a method that returns
     /// a stream: makes the call, and returns once the server has started the stream.
-    public func remoteCall<Act: DistributedActor, Err: Error, Element: JSONCodable>(
+    public func remoteCall<Act: DistributedActor, Err: Error, Element: JSONCodable & SendableMetatype>(
         on actor: Act,
         target: RemoteCallTarget,
         invocation: inout RPCInvocationEncoder,

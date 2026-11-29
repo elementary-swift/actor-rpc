@@ -61,16 +61,16 @@ struct RPCErrorBody {
 }
 
 extension RPCError {
-    /// Decodes the JSON of a code and a message, as ``withJSON(_:)`` encodes it.
+    /// Decodes the JSON of a code and a message, as ``json`` encodes it.
     init?(json: Span<UInt8>) {
         guard let body = try? NewJSONDecoder().decode(RPCErrorBody.self, from: json.bytes) else { return nil }
         self.init(Code(rawValue: body.code), body.message)
     }
 
-    /// Lends the JSON of its code and message to `body`.
-    func withJSON<Return>(_ body: (Span<UInt8>) -> Return) -> Return {
+    /// The JSON of its code and message.
+    var json: GrowableEncodingBytes {
         // Two strings always encode.
-        try! NewJSONEncoder().encode(RPCErrorBody(code: code.rawValue, message: message)) { body(Span(viewing: $0)) }
+        try! NewJSONEncoder().encode(RPCErrorBody(code: code.rawValue, message: message))
     }
 }
 

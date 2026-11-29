@@ -75,6 +75,4 @@ extension RPCError {
     static let opaque = Self(.internalError, "Internal error.")
     static let cancelled = Self(.cancelled, "The call was cancelled.")
     static let streamingUnsupported = Self(.unimplemented, "The transport cannot stream.")
-    static let notAStream = Self(.unimplemented, "The method does not return a stream.")
-    static let unexpectedStream = Self(.unimplemented, "The method returns a stream; call it through a streaming transport.")
 }

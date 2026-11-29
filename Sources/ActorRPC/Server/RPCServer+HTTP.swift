@@ -4,175 +4,116 @@ public import HTTPTypes
 import NewCodable
 
 extension RPCServer {
-    /// Answers a `POST` to `<basePath>/<serviceName>/<target>` through `sender`, like ``response(to:body:)``.
-    ///
-    /// Throws what `sender` or its writer throws, e.g. once the client is gone, which stops a stream.
-    @concurrent public func respond<Sender: RPCResponseSender & ~Copyable>(
-        to request: HTTPRequest,
-        body: Span<UInt8>,
-        sender: consuming Sender
-    ) async throws {
-        let response = await response(to: request, body: body)
-        var writer = try await sender.send(response.head)
-        try await response.body.write(into: &writer)
-        try await writer.finish(trailer: nil)
-    }
-
-    /// Answers a `POST` to `<basePath>/<serviceName>/<target>`, for hosts that send the head before
-    /// they write the body.
+    /// Answers a `POST` to `<basePath>/<serviceName>/<target>`. The host sends the head, then
+    /// writes the body.
     ///
     /// - A result is `200` with JSON, or `204` for `Void`.
-    /// - An ``RPCStream`` is `200` with JSON Lines, written as the values come, with a heartbeat
-    ///   line while none do.
+    /// - An ``RPCStream`` is `200` with JSON Lines, which run as the body is written, with a
+    ///   heartbeat line while no value comes.
     /// - A failure is JSON of its `code` and `message`, with the status that fits the code.
     ///
     /// The request must be `application/json`, which a page on another origin can only send if the
     /// host's CORS policy allows it.
     public func response(to request: HTTPRequest, body: Span<UInt8>) async -> Response {
-        do throws(Failure) {
-            let outcome = try await outcome(of: request, body: body)
-            switch consume outcome {
-            case .value(let result): return Response(head: .json, body: Body(.bytes(Array(copying: result.span))))
-            case .void: return Response(head: .noContent, body: Body(.bytes([])))
-            case .stream(let stream): return Response(head: .stream, body: Body(.stream(stream, self)))
-            case .failure(let error): throw Failure(error)
+        guard request.method == .post else {
+            return Response(RPCError(.invalidArgument, "Calls are POST requests."), status: .methodNotAllowed)
+        }
+        guard request.headerFields[.contentType]?.lowercased().hasPrefix("application/json") == true else {
+            return Response(RPCError(.invalidArgument, "Calls are application/json."), status: .unsupportedMediaType)
+        }
+        guard let path = request.path, let call = RPCCall(path: path.utf8Span, basePath: basePath, body: body) else {
+            return Response(.malformedPath)
+        }
+        return Response(await reply(to: call), heartbeat: heartbeat)
+    }
+
+    public struct Response: ~Copyable, Sendable {
+        public let head: HTTPResponse
+        public let body: Body
+
+        private init(head: HTTPResponse, body: consuming Body) {
+            self.head = head
+            self.body = body
+        }
+
+        fileprivate init(_ reply: consuming RPCReply, heartbeat: Duration?) {
+            switch consume reply {
+            case .value(let json): self.init(head: .json, body: Body(.bytes(json)))
+            case .void: self.init(head: .noContent, body: Body(.bytes(GrowableEncodingBytes())))
+            case .stream(let stream): self.init(head: .stream, body: Body(.stream(stream, heartbeat: heartbeat)))
+            case .failure(let error): self.init(error)
             }
-        } catch {
-            return Response(head: .failure(error.status), body: Body(.bytes(error.error.withJSON { Array(copying: $0) })))
+        }
+
+        fileprivate init(_ error: RPCError, status: HTTPResponse.Status? = nil) {
+            self.init(head: .failure(status ?? error.code.status), body: Body(.bytes(error.json)))
         }
     }
 
-    public struct Response: Sendable {
-        public var head: HTTPResponse
-        public var body: Body
-    }
-
-    public struct Body: Sendable {
-        fileprivate enum Source: Sendable {
-            case bytes([UInt8])
-            case stream(any RPCStreamProducer, RPCServer)
+    /// A response's body, which the host writes into its own.
+    public struct Body: ~Copyable, Sendable {
+        fileprivate enum Source: ~Copyable, Sendable {
+            case bytes(GrowableEncodingBytes)
+            case stream(RPCStreamBody, heartbeat: Duration?)
         }
 
         private let source: Source
 
-        fileprivate init(_ source: Source) {
+        fileprivate init(_ source: consuming Source) {
             self.source = source
         }
 
-        /// A stream runs while it is written, and stops when a write throws.
-        @concurrent public func write<Writer: RPCBodyWriter & ~Copyable>(into writer: inout Writer) async throws {
+        /// Lends the body to `chunk`, piece by piece. A stream runs meanwhile, and stops when
+        /// `chunk` throws, e.g. once the client is gone; this rethrows what `chunk` throws.
+        public func write(_ chunk: (Span<UInt8>) async throws -> Void) async throws {
             switch source {
-            case .bytes(let bytes) where bytes.isEmpty: break
-            case .bytes(let bytes): try await writer.write(bytes.span)
-            case .stream(let stream, let server): try await server.write(stream, into: &writer)
+            case .bytes(let bytes):
+                guard !bytes.isEmpty else { return }
+                try await chunk(bytes.span)
+            case .stream(let stream, let heartbeat):
+                try await Self.write(stream, heartbeat: heartbeat, chunk)
             }
         }
-    }
 
-    /// Answers a `POST` to `<basePath>/<serviceName>/<target>` in one piece, for hosts that can't
-    /// stream, e.g. AWS Lambda behind API Gateway.
-    ///
-    /// Answers like ``response(to:body:)``, except that a stream answers once it ends, without
-    /// heartbeats, so a stream that never ends never answers. Both bodies are borrowed.
-    @concurrent public func respond<Response>(
-        to request: HTTPRequest,
-        body: Span<UInt8>,
-        _ makeResponse: (HTTPResponse, Span<UInt8>) -> Response
-    ) async -> Response {
-        do throws(Failure) {
-            let outcome = try await outcome(of: request, body: body)
-            switch consume outcome {
-            case .value(let result): return makeResponse(.json, result.span)
-            case .void: return makeResponse(.noContent, Span())
-            case .stream(let stream):
-                var lines: [UInt8] = []
-                // Appending never throws.
-                try? await writeLines(of: stream) { lines.append(copying: $0) }
-                return makeResponse(.stream, lines.span)
-            case .failure(let error): throw Failure(error)
+        /// Writes a stream's lines as its values come, and a heartbeat line while none do.
+        private static func write(
+            _ stream: RPCStreamBody,
+            heartbeat: Duration?,
+            _ chunk: (Span<UInt8>) async throws -> Void
+        ) async throws {
+            guard let heartbeat else {
+                try await lines(of: stream, chunk)
+                return
             }
-        } catch {
-            return error.error.withJSON { makeResponse(.failure(error.status), $0) }
-        }
-    }
-
-    /// Runs the call `request` makes up to its result.
-    private func outcome(
-        of request: HTTPRequest,
-        body: Span<UInt8>
-    ) async throws(Failure) -> RPCResultHandler.Outcome {
-        guard request.method == .post else {
-            throw Failure(RPCError(.invalidArgument, "Calls are POST requests."), status: .methodNotAllowed)
-        }
-        guard request.headerFields[.contentType]?.lowercased().hasPrefix("application/json") == true else {
-            throw Failure(RPCError(.invalidArgument, "Calls are application/json."), status: .unsupportedMediaType)
-        }
-        guard let path = request.path else { throw Failure(.malformedPath) }
-        guard let call = RPCCall(path: path.utf8Span, basePath: basePath, body: body) else {
-            throw Failure(.malformedPath)
-        }
-        do {
-            return try await execute(call)
-        } catch {
-            throw Failure(error)
-        }
-    }
-
-    /// Writes a stream's lines into `writer` as its values come.
-    @concurrent fileprivate func write<Writer: RPCBodyWriter & ~Copyable>(
-        _ stream: any RPCStreamProducer,
-        into writer: inout Writer
-    ) async throws {
-        guard let heartbeat else {
-            try await writeLines(of: stream) { try await writer.write($0) }
-            return
-        }
-        // The stream writes its lines from a child task, so a heartbeat can go out while it waits
-        // for a value.
-        let lines = Handoff()
-        try await withThrowingTaskGroup { group in
-            group.addTask { await lines.produce { try await writeLines(of: stream, $0) } }
-            group.addTask {
-                while (try? await Task.sleep(for: heartbeat)) != nil { lines.pulse() }
-            }
-            while let line = try await lines.take() {
-                try await writer.write((line.isEmpty ? JSONLines.heartbeat : line).span)
-            }
-            group.cancelAll()
-        }
-    }
-
-    /// Lends `line` a line for each value of a stream, then one for its end or failure. Rethrows
-    /// what `line` throws.
-    private func writeLines(of stream: any RPCStreamProducer, _ line: (Span<UInt8>) async throws -> Void) async throws {
-        var buffer: [UInt8] = []
-        var lineFailed = false
-        do {
-            try await stream.run { value in
-                JSONLines.element(value, into: &buffer)
-                do {
-                    try await line(buffer.span)
-                } catch {
-                    lineFailed = true
-                    throw error
+            // The stream writes its lines from a child task, so a heartbeat can go out while it
+            // waits for a value.
+            let lines = Handoff()
+            try await withThrowingTaskGroup { group in
+                group.addTask { await lines.produce { try await Self.lines(of: stream, $0) } }
+                group.addTask {
+                    while (try? await Task.sleep(for: heartbeat)) != nil { lines.pulse() }
                 }
+                while let line = try await lines.take() {
+                    try await chunk((line.isEmpty ? JSONLines.heartbeat : line).span)
+                }
+                group.cancelAll()
             }
-            JSONLines.end(into: &buffer)
-        } catch where !lineFailed {
-            JSONLines.failure(RPCError(reporting: error, to: onError), into: &buffer)
         }
-        try await line(buffer.span)
-    }
-}
 
-/// A call's failure, with the status to answer it with.
-private struct Failure: Error {
-    var error: RPCError
-    var status: HTTPResponse.Status
-
-    init(_ error: RPCError, status: HTTPResponse.Status? = nil) {
-        self.error = error
-        self.status = status ?? error.code.status
+        /// Lends `line` a line for each value of a stream, then one for its end or failure.
+        private static func lines(of stream: RPCStreamBody, _ line: (Span<UInt8>) async throws -> Void) async throws {
+            var buffer: [UInt8] = []
+            let failure = try await stream.run { value in
+                JSONLines.element(value, into: &buffer)
+                try await line(buffer.span)
+            }
+            if let failure {
+                JSONLines.failure(failure, into: &buffer)
+            } else {
+                JSONLines.end(into: &buffer)
+            }
+            try await line(buffer.span)
+        }
     }
 }
 

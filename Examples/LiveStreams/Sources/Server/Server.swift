@@ -18,9 +18,8 @@ struct LiveServer {
                 status: response.head.status,
                 headers: response.head.headerFields,
                 body: ResponseBody { writer in
-                    var writer = BodyWriter(base: writer)
-                    try await response.body.write(into: &writer)
-                    try await writer.finish(trailer: nil)
+                    try await response.body.write { try await writer.write(ByteBuffer(copying: $0)) }
+                    try await writer.finish(nil)
                 }
             )
         }
@@ -31,17 +30,9 @@ struct LiveServer {
     }
 }
 
-/// Writes ActorRPC's body to Hummingbird's.
-struct BodyWriter: RPCBodyWriter {
-    var base: any ResponseBodyWriter
-
-    mutating func write(_ bytes: Span<UInt8>) async throws {
-        var buffer = ByteBuffer()
-        buffer.writeBytes(bytes.bytes)
-        try await base.write(buffer)
-    }
-
-    consuming func finish(trailer: HTTPFields?) async throws {
-        try await base.finish(trailer)
+extension ByteBuffer {
+    init(copying bytes: Span<UInt8>) {
+        self.init()
+        writeBytes(bytes.bytes)
     }
 }

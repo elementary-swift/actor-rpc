@@ -47,56 +47,42 @@ public struct RPCInvocationDecoder: DistributedTargetInvocationDecoder {
 public final class RPCResultHandler: DistributedTargetInvocationResultHandler {
     public typealias SerializationRequirement = JSONCodable
 
-    /// How a call ended. A result stays in the encoder's buffer until the server hands it out.
-    enum Outcome: ~Copyable {
-        // TODO: GrowableEncodingBytes is likely to leave NewCodable; switch to whatever owns the bytes then.
-        case value(GrowableEncodingBytes)
-        case void
-        /// The method returned an ``RPCStream``, which runs once the server sends it.
-        case stream(any RPCStreamProducer)
-        case failure(RPCError)
-    }
+    private var reply: RPCReply?
+    private let onError: @Sendable (any Error) -> Void
 
-    private(set) var outcome: Outcome = .failure(.opaque)
-    private let onError: (any Error) -> Void
-
-    init(onError: @escaping (any Error) -> Void) {
+    init(onError: @escaping @Sendable (any Error) -> Void) {
         self.onError = onError
     }
 
     public func onReturn<Success: JSONCodable>(value: Success) async throws {
         #if !hasFeature(Embedded)
-        if let stream = value as? any RPCStreamProducer {
-            outcome = .stream(stream)
+        // The runtime calls this generically, whatever the method returns, so only a cast can
+        // tell a stream apart.
+        if let stream = value as? any RPCStreamResult {
+            reply = .stream(stream.body(reporting: onError))
             return
         }
         #endif
-        outcome = .value(try NewJSONEncoder().encode(value))
+        reply = .value(try NewJSONEncoder().encode(value))
     }
 
     public func onReturnVoid() async throws {
-        outcome = .void
+        reply = .void
     }
 
     #if hasFeature(Embedded)
     // Embedded Swift only calls remote actors, so it never runs a call to report on.
     public func onThrow(error: any Error) async throws {
-        outcome = .failure(.opaque)
+        reply = .failure(.opaque)
     }
     #else
     public func onThrow<Err: Error>(error: Err) async throws {
-        fail(with: error)
+        reply = .failure(RPCError(reporting: error, to: onError))
     }
 
-    func fail(with error: any Error) {
-        outcome = .failure(RPCError(reporting: error, to: onError))
-    }
-
-    /// Hands out the outcome, leaving a failure in its place.
-    func takeOutcome() -> Outcome {
-        var outcome = Outcome.failure(.opaque)
-        swap(&outcome, &self.outcome)
-        return outcome
+    /// Hands out the reply, once.
+    func takeReply() -> RPCReply {
+        reply.take() ?? .failure(.opaque)
     }
     #endif
 }

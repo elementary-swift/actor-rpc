@@ -28,7 +28,7 @@ struct StaticHTTPExecutor: RPCHTTPExecutor {
     }
 }
 
-/// Runs the server's streaming `respond` next to the client, connected the way a socket would be.
+/// Runs the server next to the client, connected the way a socket would be.
 final class StreamingLoopback: RPCHTTPExecutor {
     let server: RPCServer
     /// Splits every write into chunks of this many bytes, to cut lines apart.
@@ -42,48 +42,22 @@ final class StreamingLoopback: RPCHTTPExecutor {
 
     func perform(_ request: HTTPRequest, body: Span<UInt8>) async throws -> RPCHTTPResponse<PipeReader> {
         requests.withLock { $0.append(request) }
-        let body = Array(copying: body)
-        let (heads, head) = AsyncStream<HTTPResponse>.makeStream()
+        let response = await server.response(to: request, body: body)
+        let head = response.head
         let pipe = Handoff()
-        let server = server
-        let sender = PipeSender(head: head, pipe: pipe, chunkSize: chunkSize)
-        let task = Task { try await server.respond(to: request, body: body.span, sender: sender) }
-        var iterator = heads.makeAsyncIterator()
-        guard let response = await iterator.next() else {
-            task.cancel()
-            throw CancellationError()
+        let task = Task { [chunkSize] in
+            try await response.body.write { bytes in
+                let bytes = Array(copying: bytes)
+                var start = 0
+                while start < bytes.count {
+                    let end = min(bytes.count, start + (chunkSize ?? bytes.count))
+                    try await pipe.put(Array(bytes[start..<end]))
+                    start = end
+                }
+            }
+            pipe.finish(throwing: nil)
         }
-        return RPCHTTPResponse(head: response, body: PipeReader(pipe: pipe, task: task))
-    }
-}
-
-struct PipeSender: RPCResponseSender, Sendable {
-    let head: AsyncStream<HTTPResponse>.Continuation
-    let pipe: Handoff
-    let chunkSize: Int?
-
-    func send(_ response: HTTPResponse) async throws -> PipeWriter {
-        head.yield(response)
-        return PipeWriter(pipe: pipe, chunkSize: chunkSize)
-    }
-}
-
-struct PipeWriter: RPCBodyWriter {
-    let pipe: Handoff
-    let chunkSize: Int?
-
-    mutating func write(_ bytes: Span<UInt8>) async throws {
-        let bytes = Array(copying: bytes)
-        var start = 0
-        while start < bytes.count {
-            let end = min(bytes.count, start + (chunkSize ?? bytes.count))
-            try await pipe.put(Array(bytes[start..<end]))
-            start = end
-        }
-    }
-
-    func finish(trailer: HTTPFields?) async throws {
-        pipe.finish(throwing: nil)
+        return RPCHTTPResponse(head: head, body: PipeReader(pipe: pipe, task: task))
     }
 }
 
@@ -104,29 +78,19 @@ struct PipeReader: RPCBodyReader, ~Copyable {
     }
 }
 
-/// Records what `respond` sends, in one piece.
-final class RecordingSender: RPCResponseSender, @unchecked Sendable {
-    var head: HTTPResponse?
+/// A whole response, written as a host would.
+struct Recorded {
+    var head: HTTPResponse
     var body: [UInt8] = []
-    var finished = false
-
-    func send(_ response: HTTPResponse) async throws -> RecordingWriter {
-        head = response
-        return RecordingWriter(sender: self)
-    }
 
     var text: String { String(decoding: body, as: UTF8.self) }
-}
 
-struct RecordingWriter: RPCBodyWriter {
-    let sender: RecordingSender
-
-    mutating func write(_ bytes: Span<UInt8>) async throws {
-        sender.body.append(copying: bytes)
-    }
-
-    func finish(trailer: HTTPFields?) async throws {
-        sender.finished = true
+    init(_ server: RPCServer, answering request: HTTPRequest, body: Span<UInt8>) async throws {
+        let response = await server.response(to: request, body: body)
+        head = response.head
+        var written: [UInt8] = []
+        try await response.body.write { written.append(copying: $0) }
+        self.body = written
     }
 }
 
@@ -166,10 +130,8 @@ private func sent(_ call: (any Streams) async throws -> Void) async throws -> Se
     return try #require(recorder.sent.withLock { $0 })
 }
 
-private func respond(to sent: Sent, server: RPCServer = streamServer()) async throws -> RecordingSender {
-    let sender = RecordingSender()
-    try await server.respond(to: sent.request, body: sent.body.span, sender: sender)
-    return sender
+private func respond(to sent: Sent, server: RPCServer = streamServer()) async throws -> Recorded {
+    try await Recorded(server, answering: sent.request, body: sent.body.span)
 }
 
 // MARK: - Streams over HTTP
@@ -192,9 +154,9 @@ func streamRoundTripsOverHTTP(chunkSize: Int?) async throws {
 
 @Test func errorBeforeTheStreamKeepsItsStatus() async throws {
     let refuse = try await sent { _ = try await $0.refuse() }
-    let sender = try await respond(to: refuse)
-    #expect(sender.head?.status == .forbidden)
-    #expect(sender.text == #"{"code":"permission_denied","message":"Not yours."}"#)
+    let recorded = try await respond(to: refuse)
+    #expect(recorded.head.status == .forbidden)
+    #expect(recorded.text == #"{"code":"permission_denied","message":"Not yours."}"#)
 
     await #expect(throws: RPCError(.permissionDenied, "Not yours.")) {
         _ = try await httpStreams(StreamingLoopback(server: streamServer())).refuse()
@@ -203,11 +165,10 @@ func streamRoundTripsOverHTTP(chunkSize: Int?) async throws {
 
 @Test func errorMidStreamIsTheLastLine() async throws {
     let fail = try await sent { _ = try await $0.fail(after: 1) }
-    let sender = try await respond(to: fail)
-    #expect(sender.head?.status == .ok)
-    #expect(sender.head?.headerFields[.contentType] == "application/jsonl")
-    #expect(sender.text == "{\"v\":0}\n{\"e\":{\"code\":\"failed_precondition\",\"message\":\"Refused.\"}}\n")
-    #expect(sender.finished)
+    let recorded = try await respond(to: fail)
+    #expect(recorded.head.status == .ok)
+    #expect(recorded.head.headerFields[.contentType] == "application/jsonl")
+    #expect(recorded.text == "{\"v\":0}\n{\"e\":{\"code\":\"failed_precondition\",\"message\":\"Refused.\"}}\n")
 
     var values: [Int] = []
     await #expect(throws: RPCError(.failedPrecondition, "Refused.")) {
@@ -220,30 +181,18 @@ func streamRoundTripsOverHTTP(chunkSize: Int?) async throws {
 
 @Test func streamEndsWithAnEndLine() async throws {
     let count = try await sent { _ = try await $0.count(to: 2) }
-    let sender = try await respond(to: count)
-    #expect(sender.text == "{\"v\":1}\n{\"v\":2}\n{\"end\":true}\n")
+    let recorded = try await respond(to: count)
+    #expect(recorded.text == "{\"v\":1}\n{\"v\":2}\n{\"end\":true}\n")
 }
 
 @Test func heartbeatsGoOutWhileTheStreamWaits() async throws {
     let slow = try await sent { _ = try await $0.slow() }
-    let sender = try await respond(to: slow, server: streamServer(heartbeat: .milliseconds(10)))
-    #expect(sender.text.hasPrefix("{\"v\":1}\n{}\n"))
-    #expect(sender.text.hasSuffix("{\"v\":2}\n{\"end\":true}\n"))
+    let recorded = try await respond(to: slow, server: streamServer(heartbeat: .milliseconds(10)))
+    #expect(recorded.text.hasPrefix("{\"v\":1}\n{}\n"))
+    #expect(recorded.text.hasSuffix("{\"v\":2}\n{\"end\":true}\n"))
 
     let executor = StreamingLoopback(server: streamServer(heartbeat: .milliseconds(10)), chunkSize: 2)
     #expect(try await collect(httpStreams(executor).slow()) == [1, 2])
-}
-
-@Test func bufferedRespondSendsTheWholeStream() async throws {
-    let count = try await sent { _ = try await $0.count(to: 2) }
-    let (head, text) = await streamServer().respond(to: count.request, body: count.body.span) {
-        ($0, String(decoding: Array(copying: $1), as: UTF8.self))
-    }
-    #expect(head.status == .ok)
-    #expect(text == "{\"v\":1}\n{\"v\":2}\n{\"end\":true}\n")
-
-    let buffered = StaticHTTPExecutor(status: .ok, body: text)
-    #expect(try await collect(httpStreams(buffered).count(to: 2)) == [1, 2])
 }
 
 @Test func streamWithoutAnEndLineIsInterrupted() async throws {

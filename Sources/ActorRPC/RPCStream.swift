@@ -27,7 +27,7 @@ import Synchronization
 ///
 /// It fails with what the method throws while producing, ``RPCError/Code/cancelled`` when the
 /// iterating task is cancelled, and ``RPCError/Code/unavailable`` when the connection breaks.
-public struct RPCStream<Element: JSONCodable>: AsyncSequence, Sendable {
+public struct RPCStream<Element: JSONCodable & SendableMetatype>: AsyncSequence, Sendable {
     public typealias Failure = RPCError
 
     enum Source: Sendable {
@@ -43,8 +43,7 @@ public struct RPCStream<Element: JSONCodable>: AsyncSequence, Sendable {
     }
 
     /// A stream of the values of `elements`.
-    public init<Elements: AsyncSequence & Sendable>(_ elements: Elements)
-    where Elements.Element == Element, Element: SendableMetatype {
+    public init<Elements: AsyncSequence & Sendable>(_ elements: Elements) where Elements.Element == Element {
         source = .local { write in
             for try await element in elements { try await write(element) }
         }
@@ -54,12 +53,8 @@ public struct RPCStream<Element: JSONCodable>: AsyncSequence, Sendable {
         source = .remote(ReaderSlot(reader))
     }
 
-    fileprivate init(source: Source) {
-        self.source = source
-    }
-
     public func makeAsyncIterator() -> AsyncIterator {
-        AsyncIterator(slot: ReaderSlot(source.reader()))
+        AsyncIterator(slot: ReaderSlot(reader()))
     }
 
     /// Reads the stream in the iterating task.
@@ -154,14 +149,9 @@ final class ReaderSlot: Sendable {
     }
 }
 
-/// A stream with its `Element` erased, so the server can run it.
-protocol RPCStreamProducer: Sendable {
-    /// Runs the stream and lends each value, as JSON, to `write`. Throws what the stream fails with,
-    /// and rethrows what `write` throws.
-    func run(_ write: (Span<UInt8>) async throws -> Void) async throws
-}
-
-extension RPCStream: RPCStreamProducer {
+extension RPCStream {
+    /// Runs the stream and lends each value, as JSON, to `write`. Throws what the stream fails
+    /// with, and rethrows what `write` throws.
     func run(_ write: (Span<UInt8>) async throws -> Void) async throws {
         switch source {
         case .local(let produce):
@@ -171,23 +161,19 @@ extension RPCStream: RPCStreamProducer {
             }
         case .remote:
             // A server passing on another server's stream.
-            var reader = source.reader()
+            var reader = reader()
             var value: [UInt8] = []
             while try await reader.next({ value = Array(copying: $0) }) {
                 try await write(value.span)
             }
         }
     }
-}
 
-extension RPCStream.Source {
     /// Reads the call's values, or runs the closure that writes them.
     func reader() -> any RPCStreamReader & ~Copyable {
-        switch self {
+        switch source {
         case .local:
-            // Erased, so the task doesn't capture `Element`.
-            let stream: any RPCStreamProducer = RPCStream(source: self)
-            return PushedStreamReader { try await stream.run($0) }
+            return PushedStreamReader(run)
         case .remote(let slot):
             guard let reader = slot.take() else {
                 preconditionFailure("A stream returned by a remote call can be iterated only once.")
@@ -196,6 +182,36 @@ extension RPCStream.Source {
         }
     }
 }
+
+#if !hasFeature(Embedded)
+/// A distributed method's result that is a stream, so the result handler, which only sees the
+/// result's type at run time, can tell it apart.
+protocol RPCStreamResult {
+    /// The stream with its element type erased. What it fails with goes through `onError`.
+    func body(reporting onError: @escaping @Sendable (any Error) -> Void) -> RPCStreamBody
+}
+
+extension RPCStream: RPCStreamResult {
+    func body(reporting onError: @escaping @Sendable (any Error) -> Void) -> RPCStreamBody {
+        RPCStreamBody { write in
+            var writeFailed = false
+            do {
+                try await run { value in
+                    do {
+                        try await write(value)
+                    } catch {
+                        writeFailed = true
+                        throw error
+                    }
+                }
+                return nil
+            } catch where !writeFailed {
+                return RPCError(reporting: error, to: onError)
+            }
+        }
+    }
+}
+#endif
 
 /// Only so a distributed method can return it: its values travel apart from the result.
 extension RPCStream: JSONCodable {
