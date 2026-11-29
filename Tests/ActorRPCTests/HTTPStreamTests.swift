@@ -47,7 +47,7 @@ final class StreamingLoopback: RPCHTTPExecutor {
         requests.withLock { $0.append(request) }
         let response = await server.response(to: request, body: body)
         let head = response.head
-        let pipe = Handoff()
+        let pipe = Handoff<GrowableEncodingBytes>()
         let task = Task { [chunkSize] in
             try await response.body.write { bytes in
                 var start = 0
@@ -65,7 +65,7 @@ final class StreamingLoopback: RPCHTTPExecutor {
 
 /// Cancels the server's response once released, like a closed connection.
 struct PipeReader: RPCBodyReader, ~Copyable {
-    let pipe: Handoff
+    let pipe: Handoff<GrowableEncodingBytes>
     let task: Task<Void, any Error>
 
     mutating func next(_ chunk: (Span<UInt8>) throws -> Void) async throws -> Bool {

@@ -7,14 +7,18 @@ public struct RPCInvocationDecoder: DistributedTargetInvocationDecoder {
     /// A copy, as the runtime requires a decoder that is copyable and escapable, so it can't
     /// borrow the arguments.
     private let body: [UInt8]
-    private var arguments = JSONArrayCursor()
+    /// Where to look for the next argument: past the last one's `,`, or before the array's `]`.
+    private var position: Int
     private var decoded = 0
     private let actorType: any DistributedActor.Type
 
     #if !hasFeature(Embedded)
     init(_ call: RPCCall, actorType: any DistributedActor.Type) throws(RPCError) {
         guard isStubMethod(call.target.span) else { throw .unsupportedTarget }
+        var json = JSONScanner(call.body)
+        guard json.skip(.openBracket) else { throw .malformedBody }
         self.body = Array(copying: call.body)
+        self.position = json.position
         self.actorType = actorType
     }
     #endif
@@ -26,15 +30,29 @@ public struct RPCInvocationDecoder: DistributedTargetInvocationDecoder {
     /// other actor type on the served actor. So `init` only lets a protocol's methods through.
     public mutating func decodeGenericSubstitutions() throws -> [Any.Type] { [actorType] }
 
-    /// Finds each argument only as it is decoded. Arguments past the method's last are ignored:
+    /// Takes each argument from where the last one ended, and checks what follows it, so a broken
+    /// body fails at the argument before the fault. Arguments past the method's last are ignored:
     /// the runtime doesn't say which one is the last.
     public mutating func decodeNextArgument<Argument: JSONCodable>() throws -> Argument {
         let bytes = body.span
-        guard let next = arguments.next(in: bytes) else { throw RPCError.malformedBody }
-        guard let range = next else { throw RPCError.missingArgument }
+        var json = JSONScanner(bytes, from: position)
+        if json.skip(.closeBracket) {
+            guard json.isAtEnd() else { throw RPCError.malformedBody }
+            throw RPCError.missingArgument
+        }
+        guard let argument = json.skipValue() else { throw RPCError.malformedBody }
+        let end = json.position
+        if json.skip(.comma) {
+            guard let next = json.peek(), next != .closeBracket else { throw RPCError.malformedBody }
+            position = json.position
+        } else {
+            guard json.skip(.closeBracket), json.isAtEnd() else { throw RPCError.malformedBody }
+            // The next call finds the `]`, and that the method asks for one argument too many.
+            position = end
+        }
         decoded += 1
         do {
-            return try NewJSONDecoder().decode(Argument.self, from: bytes.bytes.extracting(range))
+            return try NewJSONDecoder().decode(Argument.self, from: bytes.bytes.extracting(argument))
         } catch {
             throw RPCError(.invalidArgument, "Argument \(decoded) does not decode: \(error)")
         }

@@ -97,7 +97,7 @@ public struct RPCStream<Element: JSONCodable & SendableMetatype>: AsyncSequence,
 ///
 /// Dropping it cancels the task.
 struct PushedStreamReader: RPCReplyReader, ~Copyable {
-    private let handoff = Handoff()
+    private let handoff = Handoff<GrowableEncodingBytes>()
     private let task: Task<Void, Never>
 
     init(_ produce: sending @escaping (_ value: (consuming GrowableEncodingBytes) async throws -> Void) async throws -> Void) {

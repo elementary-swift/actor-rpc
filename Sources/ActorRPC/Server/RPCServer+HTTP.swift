@@ -81,38 +81,31 @@ extension RPCServer {
     /// Writes a stream's lines as its values come, and a heartbeat line while none do.
     fileprivate func write(_ stream: any RPCEncodedStream, _ chunk: (Span<UInt8>) async throws -> Void) async throws {
         guard let heartbeat else {
-            try await lines(of: stream) { try await chunk($0.span) }
+            try await lines(of: stream) { try await $0.write(to: chunk) }
             return
         }
-        // The stream writes its lines from a child task, so a heartbeat can go out while it waits
+        // The stream makes its lines in a child task, so a heartbeat can go out while it waits
         // for a value.
-        let lines = Handoff()
+        let lines = Handoff<JSONLine>(pulse: { .heartbeat })
         try await withThrowingTaskGroup { group in
             group.addTask { await lines.produce { try await self.lines(of: stream, $0) } }
             group.addTask {
                 while (try? await Task.sleep(for: heartbeat)) != nil { lines.pulse() }
             }
             while let line = try await lines.take() {
-                if line.isEmpty {
-                    try await chunk(JSONLines.heartbeat.utf8Span.span)
-                } else {
-                    try await chunk(line.span)
-                }
+                try await line.write(to: chunk)
             }
             group.cancelAll()
         }
     }
 
-    /// Hands `line` a line for each value of a stream, then one for its end or failure.
-    private func lines(
-        of stream: any RPCEncodedStream,
-        _ line: (consuming GrowableEncodingBytes) async throws -> Void
-    ) async throws {
-        let failure = try await forEachValue(of: stream) { try await line(JSONLines.line(of: $0)) }
+    /// Hands `line` the lines of a stream: one for each value, then one for its end or failure.
+    private func lines(of stream: any RPCEncodedStream, _ line: (consuming JSONLine) async throws -> Void) async throws {
+        let failure = try await forEachValue(of: stream) { try await line(.value($0)) }
         if let failure {
-            try await line(JSONLines.line(of: failure))
+            try await line(.failure(failure))
         } else {
-            try await line(JSONLines.endLine())
+            try await line(.end)
         }
     }
 }

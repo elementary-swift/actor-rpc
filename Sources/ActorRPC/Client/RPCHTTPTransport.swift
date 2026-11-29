@@ -82,7 +82,10 @@ public struct RPCHTTPTransport<Executor: RPCHTTPExecutor>: RPCTransport {
             let bytes = try await body.readToEnd()
             throw RPCError(status, body: bytes.span)
         }
-        return ReplyReader(body: body, reply: reply)
+        switch reply {
+        case .value: return ValueReader(body)
+        case .stream: return JSONLinesReader(body)
+        }
     }
 
     private func request(for call: borrowing RPCCall, expecting reply: RPCReplyKind) async throws -> HTTPRequest {
@@ -102,89 +105,25 @@ public struct RPCHTTPTransport<Executor: RPCHTTPExecutor>: RPCTransport {
         )
     }
 
-    /// Reads a reply as its body arrives: a value as the whole body, a stream's values as the
-    /// lines of its JSON Lines, each lent in place.
-    struct ReplyReader: RPCReplyReader, ~Copyable {
-        private var body: Executor.Reader
-        private let reply: RPCReplyKind
-        private var lines = JSONLines.Lines()
-        private var bodyEnded = false
-        private var replyEnded = false
+    /// Reads a value reply: the whole body is the value, and an empty one is none, as for `Void`.
+    struct ValueReader: RPCReplyReader, ~Copyable {
+        private var body: Executor.Reader?
 
-        fileprivate init(body: consuming Executor.Reader, reply: RPCReplyKind) {
-            self.body = body
-            self.reply = reply
+        fileprivate init(_ body: consuming Executor.Reader) {
+            self.body = Optional(body)
         }
 
         mutating func next(_ value: (Span<UInt8>) throws -> Void) async throws -> Bool {
-            guard !replyEnded else { return false }
-            switch reply {
-            case .value: return try await nextValue(value)
-            case .stream: return try await nextLine(value)
-            }
-        }
-
-        /// Lends the whole body, unless it is empty, as for `Void`.
-        private mutating func nextValue(_ value: (Span<UInt8>) throws -> Void) async throws -> Bool {
-            replyEnded = true
+            guard var body = body.take() else { return false }
             let json = try await body.readToEnd()
-            bodyEnded = true
             guard !json.isEmpty else { return false }
             try value(json.span)
             return true
-        }
-
-        private mutating func nextLine(_ value: (Span<UInt8>) throws -> Void) async throws -> Bool {
-            while true {
-                var frame = try lines.next { try Self.frame($0, lending: value) }
-                if case nil = frame {
-                    guard !bodyEnded else { throw RPCError.interruptedStream }
-                    let more = try await body.next { chunk in
-                        frame = try lines.next(in: chunk) { try Self.frame($0, lending: value) }
-                    }
-                    bodyEnded = !more
-                }
-                switch frame {
-                case .value?:
-                    return true
-                case .heartbeat?, nil:
-                    continue
-                case .end?:
-                    replyEnded = true
-                    // The stream is complete; a connection that breaks after it changes nothing.
-                    try? await skipToEnd()
-                    return false
-                case .failure(let error)?:
-                    replyEnded = true
-                    try? await skipToEnd()
-                    throw error
-                }
-            }
-        }
-
-        /// What `line` says. Lends a value's line to `value`.
-        private static func frame(
-            _ line: Span<UInt8>,
-            lending value: (Span<UInt8>) throws -> Void
-        ) throws -> JSONLines.Frame {
-            guard let frame = JSONLines.frame(line) else { throw RPCError.malformedResponse }
-            if case .value = frame { try value(line) }
-            return frame
-        }
-
-        /// Reads what follows a stream's last line, so the request completes rather than being
-        /// aborted.
-        private mutating func skipToEnd() async throws {
-            while !bodyEnded {
-                bodyEnded = try await !body.next { _ in }
-            }
         }
     }
 }
 
 extension RPCError {
-    static let interruptedStream = Self(.unavailable, "The stream ended before the server finished it.")
-
     /// The error a failed response carries.
     fileprivate init(_ status: HTTPResponse.Status, body: Span<UInt8>) {
         if let error = RPCError(json: body) {
