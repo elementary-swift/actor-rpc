@@ -81,9 +81,10 @@ public struct RPCStream<Element: JSONCodable & SendableMetatype>: AsyncSequence,
             }
         }
 
+        /// Decodes a value, which comes as `[<value>]`.
         private static func decode(_ json: Span<UInt8>) throws(RPCError) -> Element {
             do {
-                return try NewJSONDecoder().decode(Element.self, from: json.bytes)
+                return try NewJSONDecoder().decode(InlineArray<1, Element>.self, from: json.bytes)[0]
             } catch {
                 throw .malformedResponse
             }
@@ -99,7 +100,7 @@ struct PushedStreamReader: RPCReplyReader, ~Copyable {
     private let handoff = Handoff()
     private let task: Task<Void, Never>
 
-    init(_ produce: sending @escaping (_ element: (Span<UInt8>) async throws -> Void) async throws -> Void) {
+    init(_ produce: sending @escaping (_ value: (consuming GrowableEncodingBytes) async throws -> Void) async throws -> Void) {
         let handoff = handoff
         task = Task { await handoff.produce(produce) }
     }
@@ -155,21 +156,19 @@ final class ReaderSlot: Sendable {
 }
 
 extension RPCStream {
-    /// Runs the stream and lends each value, as JSON, to `body`. Throws what the stream fails
-    /// with, and rethrows what `body` throws.
-    func forEachValue(_ body: (Span<UInt8>) async throws -> Void) async throws {
+    func forEachValue(_ body: (consuming GrowableEncodingBytes) async throws -> Void) async throws {
         switch source {
         case .local(let produce):
             try await produce { value in
-                let json = try NewJSONEncoder().encode(value)
-                try await body(json.span)
+                let one: InlineArray<1, Element> = [value]
+                try await body(try NewJSONEncoder().encode(one))
             }
         case .remote:
-            // A server passing on another server's stream.
+            // A server passing on another server's stream, whose values already come as `[<value>]`.
             var reader = reader()
-            var value: [UInt8] = []
-            while try await reader.next({ value = Array(copying: $0) }) {
-                try await body(value.span)
+            var value: GrowableEncodingBytes?
+            while try await reader.next({ value = GrowableEncodingBytes(copying: $0) }) {
+                try await body(value.take()!)
             }
         }
     }
@@ -193,9 +192,9 @@ extension RPCStream {
 /// The result handler only learns a method's return type at run time, so it tells a stream apart
 /// by casting to this.
 protocol RPCEncodedStream: Sendable {
-    /// Runs the stream and lends each value, as JSON, to `body`. Throws what the stream fails
-    /// with, and rethrows what `body` throws.
-    func forEachValue(_ body: (Span<UInt8>) async throws -> Void) async throws
+    /// Runs the stream and hands each value to `body` as JSON, as `[<value>]` the way every
+    /// transport carries it. Throws what the stream fails with, and rethrows what `body` throws.
+    func forEachValue(_ body: (consuming GrowableEncodingBytes) async throws -> Void) async throws
 }
 
 extension RPCStream: RPCEncodedStream {}

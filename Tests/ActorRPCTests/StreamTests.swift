@@ -21,6 +21,7 @@ protocol Streams: RPCService {
     distributed func clicks() async throws -> RPCStream<Int>
     distributed func click() async throws
     distributed func slow() async throws -> RPCStream<Int>
+    distributed func gaps() async throws -> RPCStream<Int?>
 }
 
 extension Streams {
@@ -96,6 +97,12 @@ distributed actor StreamActor: Streams {
             try await write(1)
             try await Task.sleep(for: .milliseconds(60))
             try await write(2)
+        }
+    }
+
+    distributed func gaps() -> RPCStream<Int?> {
+        RPCStream { write in
+            for value in [1, nil, 3] { try await write(value) }
         }
     }
 

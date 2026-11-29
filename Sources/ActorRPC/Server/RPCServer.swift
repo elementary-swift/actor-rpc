@@ -32,7 +32,7 @@ public struct RPCServer: Sendable {
 
     /// - Parameters:
     ///   - basePath: Where the host mounts ActorRPC, e.g. `/rpc`. No trailing slash.
-    ///   - heartbeat: How often an idle stream sends a `{}` line, so proxies keep it open. `nil` sends none.
+    ///   - heartbeat: How often an idle stream sends a `[]` line, so proxies keep it open. `nil` sends none.
     ///   - onError: Sees every error whose details a call hides from its caller.
     public init(
         basePath: String = "",
@@ -89,12 +89,12 @@ public struct RPCServer: Sendable {
         }
     }
 
-    /// Runs a stream a call returned and lends each value, as JSON, to `body`. Returns what the
-    /// stream failed with, as its caller sees it, or `nil` once it ends. Throws only what `body`
-    /// throws, e.g. once the client is gone.
+    /// Runs a stream a call returned and hands each value to `body`, as `[<value>]`. Returns what
+    /// the stream failed with, as its caller sees it, or `nil` once it ends. Throws only what
+    /// `body` throws, e.g. once the client is gone.
     func forEachValue(
         of stream: any RPCEncodedStream,
-        _ body: (Span<UInt8>) async throws -> Void
+        _ body: (consuming GrowableEncodingBytes) async throws -> Void
     ) async throws -> RPCError? {
         var bodyFailed = false
         do {
@@ -150,7 +150,7 @@ private func runtimeName(_ target: UTF8Span) -> String {
 struct InProcessTransport: RPCTransport {
     let server: RPCServer
 
-    func call(_ call: sending RPCCall, expecting reply: RPCReplyKind) async throws -> sending Reader {
+    func call(_ call: sending RPCCall, expecting reply: RPCReplyKind) async throws -> sending any RPCReplyReader & ~Copyable {
         try Reader(await server.reply(to: call), expecting: reply, server: server)
     }
 

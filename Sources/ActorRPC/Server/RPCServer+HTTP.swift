@@ -81,7 +81,7 @@ extension RPCServer {
     /// Writes a stream's lines as its values come, and a heartbeat line while none do.
     fileprivate func write(_ stream: any RPCEncodedStream, _ chunk: (Span<UInt8>) async throws -> Void) async throws {
         guard let heartbeat else {
-            try await lines(of: stream, chunk)
+            try await lines(of: stream) { try await chunk($0.span) }
             return
         }
         // The stream writes its lines from a child task, so a heartbeat can go out while it waits
@@ -93,25 +93,27 @@ extension RPCServer {
                 while (try? await Task.sleep(for: heartbeat)) != nil { lines.pulse() }
             }
             while let line = try await lines.take() {
-                try await chunk((line.isEmpty ? JSONLines.heartbeat : line).span)
+                if line.isEmpty {
+                    try await chunk(JSONLines.heartbeat.utf8Span.span)
+                } else {
+                    try await chunk(line.span)
+                }
             }
             group.cancelAll()
         }
     }
 
-    /// Lends `line` a line for each value of a stream, then one for its end or failure.
-    private func lines(of stream: any RPCEncodedStream, _ line: (Span<UInt8>) async throws -> Void) async throws {
-        var buffer: [UInt8] = []
-        let failure = try await forEachValue(of: stream) { value in
-            JSONLines.element(value, into: &buffer)
-            try await line(buffer.span)
-        }
+    /// Hands `line` a line for each value of a stream, then one for its end or failure.
+    private func lines(
+        of stream: any RPCEncodedStream,
+        _ line: (consuming GrowableEncodingBytes) async throws -> Void
+    ) async throws {
+        let failure = try await forEachValue(of: stream) { try await line(JSONLines.line(of: $0)) }
         if let failure {
-            JSONLines.failure(failure, into: &buffer)
+            try await line(JSONLines.line(of: failure))
         } else {
-            JSONLines.end(into: &buffer)
+            try await line(JSONLines.endLine())
         }
-        try await line(buffer.span)
     }
 }
 

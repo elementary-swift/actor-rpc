@@ -49,27 +49,32 @@ public struct FetchExecutor: RPCHTTPExecutor {
         let reader: ReadableStreamDefaultReader?
         let abort: Abort
         var ended = false
+        /// Holds each chunk while it is lent, copied in from JavaScript.
+        var buffer = UniqueArray<UInt8>()
 
-        public nonisolated(nonsending) mutating func read(into buffer: inout [UInt8]) async throws -> HTTPFields?? {
-            // `fetch` never shows trailers.
+        public nonisolated(nonsending) mutating func next(_ chunk: (Span<UInt8>) throws -> Void) async throws -> Bool {
             guard let reader else {
                 ended = true
-                return .some(nil)
+                return false
             }
-            let result = try await abort.onCancel { try await reader.read() }
-            if result.done {
-                ended = true
-                return .some(nil)
-            }
-            guard let value = result.value else { return nil }
-            let count = value.length
-            buffer.append(addingCapacity: count) { output in
-                unsafe output.withUnsafeMutableBufferPointer { bytes, initialized in
-                    unsafe value.copyMemory(to: bytes.extracting(..<count))
-                    initialized = count
+            while true {
+                let result = try await abort.onCancel { try await reader.read() }
+                if result.done {
+                    ended = true
+                    return false
                 }
+                guard let value = result.value else { continue }
+                let count = value.length
+                buffer.removeAll()
+                buffer.append(addingCount: count) { output in
+                    unsafe output.withUnsafeMutableBufferPointer { bytes, initialized in
+                        unsafe value.copyMemory(to: bytes.extracting(..<count))
+                        initialized = count
+                    }
+                }
+                try chunk(buffer.span)
+                return true
             }
-            return nil
         }
 
         deinit {

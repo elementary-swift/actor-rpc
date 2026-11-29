@@ -4,18 +4,17 @@ public import NewCodable
 public struct RPCInvocationDecoder: DistributedTargetInvocationDecoder {
     public typealias SerializationRequirement = JSONCodable
 
+    /// A copy, as the runtime requires a decoder that is copyable and escapable, so it can't
+    /// borrow the arguments.
     private let body: [UInt8]
-    private let elements: [Range<Int>]
-    private var next = 0
+    private var arguments = JSONArrayCursor()
+    private var decoded = 0
     private let actorType: any DistributedActor.Type
 
     #if !hasFeature(Embedded)
     init(_ call: RPCCall, actorType: any DistributedActor.Type) throws(RPCError) {
         guard isStubMethod(call.target.span) else { throw .unsupportedTarget }
-        guard let elements = JSONArray.elements(of: call.body) else { throw .malformedBody }
-        // The runtime requires an escapable decoder, so it can't borrow the arguments.
         self.body = Array(copying: call.body)
-        self.elements = elements
         self.actorType = actorType
     }
     #endif
@@ -27,15 +26,17 @@ public struct RPCInvocationDecoder: DistributedTargetInvocationDecoder {
     /// other actor type on the served actor. So `init` only lets a protocol's methods through.
     public mutating func decodeGenericSubstitutions() throws -> [Any.Type] { [actorType] }
 
-    /// Arguments past the method's last are ignored: the runtime doesn't say which one is the last.
+    /// Finds each argument only as it is decoded. Arguments past the method's last are ignored:
+    /// the runtime doesn't say which one is the last.
     public mutating func decodeNextArgument<Argument: JSONCodable>() throws -> Argument {
-        guard next < elements.count else { throw RPCError.missingArgument }
-        let range = elements[next]
-        next += 1
+        let bytes = body.span
+        guard let next = arguments.next(in: bytes) else { throw RPCError.malformedBody }
+        guard let range = next else { throw RPCError.missingArgument }
+        decoded += 1
         do {
-            return try NewJSONDecoder().decode(Argument.self, from: body.span.bytes.extracting(range))
+            return try NewJSONDecoder().decode(Argument.self, from: bytes.bytes.extracting(range))
         } catch {
-            throw RPCError(.invalidArgument, "Argument \(next) does not decode: \(error)")
+            throw RPCError(.invalidArgument, "Argument \(decoded) does not decode: \(error)")
         }
     }
 

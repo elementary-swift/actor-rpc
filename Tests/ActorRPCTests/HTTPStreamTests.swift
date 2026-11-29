@@ -1,10 +1,11 @@
 import HTTPTypes
+import NewCodable
 import Synchronization
 import Testing
 
 @testable import ActorRPC
 
-/// Reads its chunks one by one; the last one ends the body.
+/// Lends its chunks one by one.
 struct ChunkReader: RPCBodyReader {
     private var chunks: [[UInt8]]
 
@@ -12,9 +13,11 @@ struct ChunkReader: RPCBodyReader {
         self.chunks = chunks
     }
 
-    mutating func read(into buffer: inout [UInt8]) async throws -> HTTPFields?? {
-        if !chunks.isEmpty { buffer += chunks.removeFirst() }
-        return chunks.isEmpty ? .some(nil) : nil
+    mutating func next(_ chunk: (Span<UInt8>) throws -> Void) async throws -> Bool {
+        guard !chunks.isEmpty else { return false }
+        let bytes = chunks.removeFirst()
+        try chunk(bytes.span)
+        return true
     }
 }
 
@@ -47,11 +50,10 @@ final class StreamingLoopback: RPCHTTPExecutor {
         let pipe = Handoff()
         let task = Task { [chunkSize] in
             try await response.body.write { bytes in
-                let bytes = Array(copying: bytes)
                 var start = 0
                 while start < bytes.count {
                     let end = min(bytes.count, start + (chunkSize ?? bytes.count))
-                    try await pipe.put(Array(bytes[start..<end]))
+                    try await pipe.put(GrowableEncodingBytes(copying: bytes.extracting(start..<end)))
                     start = end
                 }
             }
@@ -66,10 +68,10 @@ struct PipeReader: RPCBodyReader, ~Copyable {
     let pipe: Handoff
     let task: Task<Void, any Error>
 
-    mutating func read(into buffer: inout [UInt8]) async throws -> HTTPFields?? {
-        guard let chunk = try await pipe.take() else { return .some(nil) }
-        buffer += chunk
-        return nil
+    mutating func next(_ chunk: (Span<UInt8>) throws -> Void) async throws -> Bool {
+        guard let bytes = try await pipe.take() else { return false }
+        try chunk(bytes.span)
+        return true
     }
 
     deinit {
@@ -89,7 +91,7 @@ struct Recorded {
         let response = await server.response(to: request, body: body)
         head = response.head
         var written: [UInt8] = []
-        try await response.body.write { written.append(copying: $0) }
+        try await response.body.write { written += Array(copying: $0) }
         self.body = written
     }
 }
@@ -168,7 +170,7 @@ func streamRoundTripsOverHTTP(chunkSize: Int?) async throws {
     let recorded = try await respond(to: fail)
     #expect(recorded.head.status == .ok)
     #expect(recorded.head.headerFields[.contentType] == "application/jsonl")
-    #expect(recorded.text == "{\"v\":0}\n{\"e\":{\"code\":\"failed_precondition\",\"message\":\"Refused.\"}}\n")
+    #expect(recorded.text == "[0]\n{\"code\":\"failed_precondition\",\"message\":\"Refused.\"}\n")
 
     var values: [Int] = []
     await #expect(throws: RPCError(.failedPrecondition, "Refused.")) {
@@ -179,24 +181,31 @@ func streamRoundTripsOverHTTP(chunkSize: Int?) async throws {
     #expect(values == [0, 1])
 }
 
-@Test func streamEndsWithAnEndLine() async throws {
+@Test func streamEndsWithANullLine() async throws {
     let count = try await sent { _ = try await $0.count(to: 2) }
     let recorded = try await respond(to: count)
-    #expect(recorded.text == "{\"v\":1}\n{\"v\":2}\n{\"end\":true}\n")
+    #expect(recorded.text == "[1]\n[2]\nnull\n")
+}
+
+@Test func nilValuesAreValuesNotTheEnd() async throws {
+    let gaps = try await sent { _ = try await $0.gaps() }
+    let recorded = try await respond(to: gaps)
+    #expect(recorded.text == "[1]\n[null]\n[3]\nnull\n")
+    #expect(try await collect(httpStreams(StreamingLoopback(server: streamServer())).gaps()) == [1, nil, 3])
 }
 
 @Test func heartbeatsGoOutWhileTheStreamWaits() async throws {
     let slow = try await sent { _ = try await $0.slow() }
     let recorded = try await respond(to: slow, server: streamServer(heartbeat: .milliseconds(10)))
-    #expect(recorded.text.hasPrefix("{\"v\":1}\n{}\n"))
-    #expect(recorded.text.hasSuffix("{\"v\":2}\n{\"end\":true}\n"))
+    #expect(recorded.text.hasPrefix("[1]\n[]\n"))
+    #expect(recorded.text.hasSuffix("[2]\nnull\n"))
 
     let executor = StreamingLoopback(server: streamServer(heartbeat: .milliseconds(10)), chunkSize: 2)
     #expect(try await collect(httpStreams(executor).slow()) == [1, 2])
 }
 
 @Test func streamWithoutAnEndLineIsInterrupted() async throws {
-    let cut = StaticHTTPExecutor(status: .ok, body: "{\"v\":1}\n{\"v\":2")
+    let cut = StaticHTTPExecutor(status: .ok, body: "[1]\n[2")
     var values: [Int] = []
     await #expect(throws: RPCError.interruptedStream) {
         for try await value in try await httpStreams(cut).count(to: 3) { values.append(value) }
@@ -204,9 +213,24 @@ func streamRoundTripsOverHTTP(chunkSize: Int?) async throws {
     #expect(values == [1])
 }
 
-@Test func unknownLinesAreSkipped() async throws {
-    let future = StaticHTTPExecutor(status: .ok, body: "{\"v\":1}\n{}\r\n{\"later\":1}\n{\"v\":2}\r\n{\"end\":true}\n")
-    #expect(try await collect(httpStreams(future).count(to: 2)) == [1, 2])
+@Test func framesMayHaveWhitespaceAround() async throws {
+    let spaced = StaticHTTPExecutor(status: .ok, body: "[1]\r\n [ ] \r\n [ 2 ] \n\tnull\r\n")
+    #expect(try await collect(httpStreams(spaced).count(to: 2)) == [1, 2])
+}
+
+@Test(arguments: ["[1,2]", #"{"later":1}"#, #""text""#, "true", "", "nul", "[1"])
+func lineThatIsNoFrameFailsTheStream(line: String) async throws {
+    let unknown = StaticHTTPExecutor(status: .ok, body: "[1]\n\(line)\n[2]\nnull\n")
+    var values: [Int] = []
+    await #expect(throws: RPCError.malformedResponse) {
+        for try await value in try await httpStreams(unknown).count(to: 2) { values.append(value) }
+    }
+    #expect(values == [1])
+}
+
+@Test func linesAfterTheEndAreIgnored() async throws {
+    let after = StaticHTTPExecutor(status: .ok, body: "[1]\nnull\n[2]\n")
+    #expect(try await collect(httpStreams(after).count(to: 2)) == [1])
 }
 
 @Test func failedResponseHeadThrowsItsError() async throws {
@@ -218,7 +242,7 @@ func streamRoundTripsOverHTTP(chunkSize: Int?) async throws {
 }
 
 @Test func undecodableValueIsMalformed() async throws {
-    let wrong = StaticHTTPExecutor(status: .ok, body: "{\"v\":\"one\"}\n{\"end\":true}\n")
+    let wrong = StaticHTTPExecutor(status: .ok, body: "[\"one\"]\nnull\n")
     await #expect(throws: RPCError.malformedResponse) { _ = try await collect(httpStreams(wrong).count(to: 1)) }
 }
 

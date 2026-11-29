@@ -144,7 +144,7 @@ private struct RecordedCall {
 private actor Recorder: RPCTransport {
     private(set) var calls: [RecordedCall] = []
 
-    nonisolated func call(_ call: sending RPCCall, expecting reply: RPCReplyKind) async -> sending OneValue {
+    nonisolated func call(_ call: sending RPCCall, expecting reply: RPCReplyKind) async -> sending any RPCReplyReader & ~Copyable {
         await record(RecordedCall(actorID: call.actorID, target: String(copying: call.target), body: Array(copying: call.body)))
         return OneValue(Array(#""reply""#.utf8))
     }
