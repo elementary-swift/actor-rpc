@@ -44,22 +44,21 @@ public struct RPCInvocationDecoder: DistributedTargetInvocationDecoder {
     public mutating func decodeReturnType() throws -> Any.Type? { nil }
 }
 
+/// Records how a call ended, for the server to answer with.
 public final class RPCResultHandler: DistributedTargetInvocationResultHandler {
     public typealias SerializationRequirement = JSONCodable
 
     private var reply: RPCReply?
-    private let onError: @Sendable (any Error) -> Void
+    private var thrown: (any Error)?
 
-    init(onError: @escaping @Sendable (any Error) -> Void) {
-        self.onError = onError
-    }
+    init() {}
 
     public func onReturn<Success: JSONCodable>(value: Success) async throws {
         #if !hasFeature(Embedded)
         // The runtime calls this generically, whatever the method returns, so only a cast can
         // tell a stream apart.
-        if let stream = value as? any RPCStreamResult {
-            reply = .stream(stream.body(reporting: onError))
+        if let stream = value as? any RPCEncodedStream {
+            reply = .stream(stream)
             return
         }
         #endif
@@ -73,16 +72,18 @@ public final class RPCResultHandler: DistributedTargetInvocationResultHandler {
     #if hasFeature(Embedded)
     // Embedded Swift only calls remote actors, so it never runs a call to report on.
     public func onThrow(error: any Error) async throws {
-        reply = .failure(.opaque)
+        thrown = error
     }
     #else
     public func onThrow<Err: Error>(error: Err) async throws {
-        reply = .failure(RPCError(reporting: error, to: onError))
+        thrown = error
     }
 
-    /// Hands out the reply, once.
-    func takeReply() -> RPCReply {
-        reply.take() ?? .failure(.opaque)
+    /// Hands out the reply, once. Throws what the method threw.
+    func takeReply() throws -> RPCReply {
+        if let thrown { throw thrown }
+        guard let reply = reply.take() else { throw RPCError.opaque }
+        return reply
     }
     #endif
 }
@@ -104,26 +105,6 @@ private func isStubMethod(_ target: Span<UInt8>) -> Bool {
     if position < target.count, target[position] == UInt8(ascii: "0") { position += 1 }
     while position < target.count, target[position].digit != nil { position += 1 }
     return position < target.count && target[position] == UInt8(ascii: "$")
-}
-
-extension RPCError {
-    /// What the caller sees of an error a call failed with. Errors that aren't meant for the
-    /// caller go to `onError`, and the caller sees ``opaque``.
-    init(reporting error: any Error, to onError: (any Error) -> Void) {
-        switch error {
-        case let error as any RPCErrorConvertible:
-            self = error.rpcError
-        case is CancellationError:
-            self = .cancelled
-        case let error as ExecuteDistributedTargetError:
-            // The runtime's message names its internals, so only `onError` sees it.
-            onError(error)
-            self = error.errorCode == .targetAccessorNotFound ? .unknownMethod : .mismatchedCall
-        default:
-            onError(error)
-            self = .opaque
-        }
-    }
 }
 
 extension UInt8 {

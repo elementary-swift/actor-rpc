@@ -62,32 +62,23 @@ public struct RPCHTTPTransport<Executor: RPCHTTPExecutor>: RPCTransport {
         self.options = options
     }
 
-    public func send(_ call: sending RPCCall, reply: (Span<UInt8>) -> Void) async throws {
-        let request = try await request(for: call, accepting: "application/json")
-        let response = try await executor.perform(request, body: call.body)
-        let status = response.head.status
-        var body = response.body
-        let bytes = try await body.collect()
-        guard status.kind == .successful else { throw RPCError(status, body: bytes.span) }
-        reply(bytes.span)
-    }
-
-    public func stream(_ call: sending RPCCall) async throws -> sending any RPCStreamReader & ~Copyable {
-        let request = try await request(for: call, accepting: JSONLines.contentType)
+    public func call(_ call: sending RPCCall, expecting reply: RPCReplyKind) async throws -> sending ReplyReader {
+        let request = try await request(for: call, expecting: reply)
         let response = try await executor.perform(request, body: call.body)
         let status = response.head.status
         var body = response.body
         guard status.kind == .successful else {
-            let bytes = try await body.collect()
+            var bytes: [UInt8] = []
+            while try await body.read(into: &bytes) == nil {}
             throw RPCError(status, body: bytes.span)
         }
-        return LineReader(body: body)
+        return ReplyReader(body: body, reply: reply)
     }
 
-    private func request(for call: borrowing RPCCall, accepting accept: String) async throws -> HTTPRequest {
+    private func request(for call: borrowing RPCCall, expecting reply: RPCReplyKind) async throws -> HTTPRequest {
         var headerFields = HTTPFields([
             HTTPField(name: .contentType, value: "application/json"),
-            HTTPField(name: .accept, value: accept),
+            HTTPField(name: .accept, value: reply == .stream ? JSONLines.contentType : "application/json"),
         ])
 
         try await options.headerFields(&headerFields)
@@ -100,56 +91,68 @@ public struct RPCHTTPTransport<Executor: RPCHTTPExecutor>: RPCTransport {
             headerFields: headerFields
         )
     }
-}
 
-extension RPCBodyReader where Self: ~Copyable {
-    /// Reads the rest of the body.
-    mutating func collect() async throws -> [UInt8] {
-        var bytes: [UInt8] = []
-        while try await read(into: &bytes) == nil {}
-        return bytes
-    }
-}
+    /// Reads a reply as its body arrives: a value as the whole body, a stream's values from its
+    /// JSON Lines.
+    public struct ReplyReader: RPCReplyReader, ~Copyable {
+        private var body: Executor.Reader
+        private let reply: RPCReplyKind
+        private var lines = JSONLines.Lines()
+        private var bodyEnded = false
 
-/// Reads a stream's values from its lines as the body arrives.
-private struct LineReader<Body: RPCBodyReader & ~Copyable>: RPCStreamReader, ~Copyable {
-    private var body: Body
-    private var lines = JSONLines.Lines()
-    private var bodyEnded = false
-
-    init(body: consuming Body) {
-        self.body = body
-    }
-
-    mutating func next(_ element: (Span<UInt8>) throws -> Void) async throws -> Bool {
-        while true {
-            // Whether more follow, or `nil` for a skipped line.
-            while let more = try lines.next({ line -> Bool? in
-                switch JSONLines.frame(line) {
-                case .element(let value):
-                    try element(line.extracting(value))
-                    return true
-                case .end: return false
-                case .failure(let error): throw error
-                case .skipped: return nil
-                }
-            }) {
-                guard let more else { continue }
-                if !more { try await readToEnd() }
-                return more
-            }
-            guard !bodyEnded else { throw RPCError.interruptedStream }
-            lines.removeRead()
-            bodyEnded = try await body.read(into: &lines.bytes) != nil
+        fileprivate init(body: consuming Executor.Reader, reply: RPCReplyKind) {
+            self.body = body
+            self.reply = reply
         }
-    }
 
-    /// Reads past the end line, so the request completes rather than being aborted.
-    private mutating func readToEnd() async throws {
-        var rest: [UInt8] = []
-        while !bodyEnded {
-            rest.removeAll(keepingCapacity: true)
-            bodyEnded = try await body.read(into: &rest) != nil
+        public mutating func next(_ value: (Span<UInt8>) throws -> Void) async throws -> Bool {
+            switch reply {
+            case .value: try await nextValue(value)
+            case .stream: try await nextLine(value)
+            }
+        }
+
+        /// Lends the whole body, unless it is empty, as for `Void`.
+        private mutating func nextValue(_ value: (Span<UInt8>) throws -> Void) async throws -> Bool {
+            guard !bodyEnded else { return false }
+            var bytes: [UInt8] = []
+            try await readToEnd(into: &bytes)
+            guard !bytes.isEmpty else { return false }
+            try value(bytes.span)
+            return true
+        }
+
+        private mutating func nextLine(_ value: (Span<UInt8>) throws -> Void) async throws -> Bool {
+            while true {
+                // Whether more follow, or `nil` for a skipped line.
+                while let more = try lines.next({ line -> Bool? in
+                    switch JSONLines.frame(line) {
+                    case .element(let element):
+                        try value(line.extracting(element))
+                        return true
+                    case .end: return false
+                    case .failure(let error): throw error
+                    case .skipped: return nil
+                    }
+                }) {
+                    guard let more else { continue }
+                    if !more {
+                        // Reads past the end line, so the request completes rather than being aborted.
+                        var rest: [UInt8] = []
+                        try await readToEnd(into: &rest)
+                    }
+                    return more
+                }
+                guard !bodyEnded else { throw RPCError.interruptedStream }
+                lines.removeRead()
+                bodyEnded = try await body.read(into: &lines.bytes) != nil
+            }
+        }
+
+        private mutating func readToEnd(into bytes: inout [UInt8]) async throws {
+            while !bodyEnded {
+                bodyEnded = try await body.read(into: &bytes) != nil
+            }
         }
     }
 }

@@ -28,7 +28,7 @@ public struct RPCServer: Sendable {
     private var services: [RPCActorID: Service] = [:]
     let basePath: String
     let heartbeat: Duration?
-    let onError: @Sendable (any Error) -> Void
+    private let onError: @Sendable (any Error) -> Void
 
     /// - Parameters:
     ///   - basePath: Where the host mounts ActorRPC, e.g. `/rpc`. No trailing slash.
@@ -74,7 +74,7 @@ public struct RPCServer: Sendable {
     }
 
     private func reply<Act: DistributedActor>(to call: RPCCall, on actor: Act) async -> RPCReply {
-        let handler = RPCResultHandler(onError: onError)
+        let handler = RPCResultHandler()
         do {
             var decoder = try RPCInvocationDecoder(call, actorType: Act.self)
             try await system.executeDistributedTarget(
@@ -83,10 +83,51 @@ public struct RPCServer: Sendable {
                 invocationDecoder: &decoder,
                 handler: handler
             )
+            return try handler.takeReply()
         } catch {
-            return .failure(RPCError(reporting: error, to: onError))
+            return .failure(callerError(for: error))
         }
-        return handler.takeReply()
+    }
+
+    /// Runs a stream a call returned and lends each value, as JSON, to `body`. Returns what the
+    /// stream failed with, as its caller sees it, or `nil` once it ends. Throws only what `body`
+    /// throws, e.g. once the client is gone.
+    func forEachValue(
+        of stream: any RPCEncodedStream,
+        _ body: (Span<UInt8>) async throws -> Void
+    ) async throws -> RPCError? {
+        var bodyFailed = false
+        do {
+            try await stream.forEachValue { value in
+                do {
+                    try await body(value)
+                } catch {
+                    bodyFailed = true
+                    throw error
+                }
+            }
+            return nil
+        } catch where !bodyFailed {
+            return callerError(for: error)
+        }
+    }
+
+    /// What the caller sees of an error a call or its stream failed with. The details of an error
+    /// that isn't meant for the caller go to `onError` only.
+    private func callerError(for error: any Error) -> RPCError {
+        switch error {
+        case let error as any RPCErrorConvertible:
+            return error.rpcError
+        case is CancellationError:
+            return .cancelled
+        case let error as ExecuteDistributedTargetError:
+            // The runtime's message names its internals.
+            onError(error)
+            return error.errorCode == .targetAccessorNotFound ? .unknownMethod : .mismatchedCall
+        default:
+            onError(error)
+            return .opaque
+        }
     }
 }
 
@@ -109,29 +150,46 @@ private func runtimeName(_ target: UTF8Span) -> String {
 struct InProcessTransport: RPCTransport {
     let server: RPCServer
 
-    func send(_ call: sending RPCCall, reply: (Span<UInt8>) -> Void) async throws {
-        try await self.call(call, reply: reply)
+    func call(_ call: sending RPCCall, expecting reply: RPCReplyKind) async throws -> sending Reader {
+        try Reader(await server.reply(to: call), expecting: reply, server: server)
     }
 
-    /// Like ``send(_:reply:)``, with the call only borrowed.
-    func call(_ call: RPCCall, reply: (Span<UInt8>) -> Void) async throws {
-        switch await server.reply(to: call) {
-        case .value(let json): reply(json.span)
-        case .void: reply(Span())
-        case .stream: throw RPCError.mismatchedCall
-        case .failure(let error): throw error
-        }
-    }
+    /// Reads a reply the server made in the same process: a value straight from the encoder's
+    /// buffer, a stream as it runs.
+    struct Reader: RPCReplyReader, ~Copyable {
+        private var value: GrowableEncodingBytes?
+        private var stream: PushedStreamReader?
 
-    func stream(_ call: sending RPCCall) async throws -> sending any RPCStreamReader & ~Copyable {
-        switch await server.reply(to: call) {
-        case .stream(let stream):
-            return PushedStreamReader { write in
-                if let failure = try await stream.run(write) { throw failure }
+        init(_ reply: consuming RPCReply, expecting kind: RPCReplyKind, server: RPCServer) throws {
+            switch consume reply {
+            case .value(let json):
+                guard kind == .value else { throw RPCError.mismatchedCall }
+                value = consume json
+                stream = nil
+            case .void:
+                guard kind == .value else { throw RPCError.mismatchedCall }
+                value = nil
+                stream = nil
+            case .stream(let encoded):
+                guard kind == .stream else { throw RPCError.mismatchedCall }
+                value = nil
+                stream = PushedStreamReader { write in
+                    if let failure = try await server.forEachValue(of: encoded, write) { throw failure }
+                }
+            case .failure(let error):
+                throw error
             }
-        case .value: throw RPCError.mismatchedCall
-        case .void: throw RPCError.mismatchedCall
-        case .failure(let error): throw error
+        }
+
+        mutating func next(_ value: (Span<UInt8>) throws -> Void) async throws -> Bool {
+            if let json = self.value.take() {
+                try value(json.span)
+                return true
+            }
+            guard var stream = stream.take() else { return false }
+            guard try await stream.next(value) else { return false }
+            self.stream = consume stream
+            return true
         }
     }
 }

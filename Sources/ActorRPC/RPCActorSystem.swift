@@ -56,8 +56,10 @@ public final class RPCActorSystem: DistributedActorSystem, Sendable {
         throwing: Err.Type,
         returning: Res.Type
     ) async throws -> Res where Act.ID == ActorID {
-        let result = try await send(invocation, to: actor.id, target: target) { reply in
-            try? NewJSONDecoder().decode(Res.self, from: reply.bytes)
+        var reply = try await call(invocation, on: actor.id, target: target, expecting: .value)
+        var result: Res?
+        guard try await reply.next({ result = try? NewJSONDecoder().decode(Res.self, from: $0.bytes) }) else {
+            throw RPCError.missingReply
         }
         guard let result else { throw RPCError.malformedResponse }
         return result
@@ -72,11 +74,7 @@ public final class RPCActorSystem: DistributedActorSystem, Sendable {
         throwing: Err.Type,
         returning: RPCStream<Element>.Type
     ) async throws -> RPCStream<Element> where Act.ID == ActorID {
-        guard let transport else { throw RPCError.unknownActor(actor.id) }
-        let reader = try await target.withName { name in
-            try await transport.stream(RPCCall(actorID: actor.id, target: name, body: invocation.body.span))
-        }
-        return RPCStream(reading: reader)
+        RPCStream(reading: try await call(invocation, on: actor.id, target: target, expecting: .stream))
     }
 
     public func remoteCallVoid<Act: DistributedActor, Err: Error>(
@@ -85,28 +83,23 @@ public final class RPCActorSystem: DistributedActorSystem, Sendable {
         invocation: inout RPCInvocationEncoder,
         throwing: Err.Type
     ) async throws where Act.ID == ActorID {
-        try await send(invocation, to: actor.id, target: target) { _ in }
+        var reply = try await call(invocation, on: actor.id, target: target, expecting: .value)
+        // Read to the end, so the call completes rather than being cancelled.
+        while try await reply.next({ _ in }) {}
     }
 
-    /// Sends the call with its target and arguments borrowed in place.
-    private func send<Reply>(
+    /// Makes the call with its target and arguments borrowed in place, and returns its reply.
+    private func call(
         _ invocation: borrowing RPCInvocationEncoder,
-        to actorID: RPCActorID,
+        on actorID: RPCActorID,
         target: RemoteCallTarget,
-        reply: (Span<UInt8>) -> Reply
-    ) async throws -> Reply {
+        expecting reply: RPCReplyKind
+    ) async throws -> sending any RPCReplyReader & ~Copyable {
         // A server never resolves a remote actor, so it never gets here.
         guard let transport else { throw RPCError.unknownActor(actorID) }
-        // Embedded can't specialize a generic method called through `any RPCTransport`, so the
-        // transport's reply returns nothing and the result comes out here.
-        var result: Reply?
-        try await target.withName { name in
-            try await transport.send(RPCCall(actorID: actorID, target: name, body: invocation.body.span)) {
-                result = reply($0)
-            }
+        return try await target.withName { name in
+            try await transport.call(RPCCall(actorID: actorID, target: name, body: invocation.body.span), expecting: reply)
         }
-        guard let result else { throw RPCError.missingReply }
-        return result
     }
 }
 

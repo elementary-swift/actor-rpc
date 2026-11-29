@@ -24,7 +24,7 @@ extension RPCServer {
         guard let path = request.path, let call = RPCCall(path: path.utf8Span, basePath: basePath, body: body) else {
             return Response(.malformedPath)
         }
-        return Response(await reply(to: call), heartbeat: heartbeat)
+        return Response(await reply(to: call), server: self)
     }
 
     public struct Response: ~Copyable, Sendable {
@@ -36,11 +36,11 @@ extension RPCServer {
             self.body = body
         }
 
-        fileprivate init(_ reply: consuming RPCReply, heartbeat: Duration?) {
+        fileprivate init(_ reply: consuming RPCReply, server: RPCServer) {
             switch consume reply {
             case .value(let json): self.init(head: .json, body: Body(.bytes(json)))
             case .void: self.init(head: .noContent, body: Body(.bytes(GrowableEncodingBytes())))
-            case .stream(let stream): self.init(head: .stream, body: Body(.stream(stream, heartbeat: heartbeat)))
+            case .stream(let stream): self.init(head: .stream, body: Body(.stream(stream, server)))
             case .failure(let error): self.init(error)
             }
         }
@@ -54,7 +54,7 @@ extension RPCServer {
     public struct Body: ~Copyable, Sendable {
         fileprivate enum Source: ~Copyable, Sendable {
             case bytes(GrowableEncodingBytes)
-            case stream(RPCStreamBody, heartbeat: Duration?)
+            case stream(any RPCEncodedStream, RPCServer)
         }
 
         private let source: Source
@@ -70,50 +70,48 @@ extension RPCServer {
             case .bytes(let bytes):
                 guard !bytes.isEmpty else { return }
                 try await chunk(bytes.span)
-            case .stream(let stream, let heartbeat):
-                try await Self.write(stream, heartbeat: heartbeat, chunk)
+            case .stream(let stream, let server):
+                try await server.write(stream, chunk)
             }
         }
+    }
+}
 
-        /// Writes a stream's lines as its values come, and a heartbeat line while none do.
-        private static func write(
-            _ stream: RPCStreamBody,
-            heartbeat: Duration?,
-            _ chunk: (Span<UInt8>) async throws -> Void
-        ) async throws {
-            guard let heartbeat else {
-                try await lines(of: stream, chunk)
-                return
-            }
-            // The stream writes its lines from a child task, so a heartbeat can go out while it
-            // waits for a value.
-            let lines = Handoff()
-            try await withThrowingTaskGroup { group in
-                group.addTask { await lines.produce { try await Self.lines(of: stream, $0) } }
-                group.addTask {
-                    while (try? await Task.sleep(for: heartbeat)) != nil { lines.pulse() }
-                }
-                while let line = try await lines.take() {
-                    try await chunk((line.isEmpty ? JSONLines.heartbeat : line).span)
-                }
-                group.cancelAll()
-            }
+extension RPCServer {
+    /// Writes a stream's lines as its values come, and a heartbeat line while none do.
+    fileprivate func write(_ stream: any RPCEncodedStream, _ chunk: (Span<UInt8>) async throws -> Void) async throws {
+        guard let heartbeat else {
+            try await lines(of: stream, chunk)
+            return
         }
+        // The stream writes its lines from a child task, so a heartbeat can go out while it waits
+        // for a value.
+        let lines = Handoff()
+        try await withThrowingTaskGroup { group in
+            group.addTask { await lines.produce { try await self.lines(of: stream, $0) } }
+            group.addTask {
+                while (try? await Task.sleep(for: heartbeat)) != nil { lines.pulse() }
+            }
+            while let line = try await lines.take() {
+                try await chunk((line.isEmpty ? JSONLines.heartbeat : line).span)
+            }
+            group.cancelAll()
+        }
+    }
 
-        /// Lends `line` a line for each value of a stream, then one for its end or failure.
-        private static func lines(of stream: RPCStreamBody, _ line: (Span<UInt8>) async throws -> Void) async throws {
-            var buffer: [UInt8] = []
-            let failure = try await stream.run { value in
-                JSONLines.element(value, into: &buffer)
-                try await line(buffer.span)
-            }
-            if let failure {
-                JSONLines.failure(failure, into: &buffer)
-            } else {
-                JSONLines.end(into: &buffer)
-            }
+    /// Lends `line` a line for each value of a stream, then one for its end or failure.
+    private func lines(of stream: any RPCEncodedStream, _ line: (Span<UInt8>) async throws -> Void) async throws {
+        var buffer: [UInt8] = []
+        let failure = try await forEachValue(of: stream) { value in
+            JSONLines.element(value, into: &buffer)
             try await line(buffer.span)
         }
+        if let failure {
+            JSONLines.failure(failure, into: &buffer)
+        } else {
+            JSONLines.end(into: &buffer)
+        }
+        try await line(buffer.span)
     }
 }
 

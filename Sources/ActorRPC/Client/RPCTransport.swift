@@ -1,28 +1,30 @@
-/// Delivers a call to a server and lends `reply` the JSON it answers with, or no bytes for `Void`.
-///
-/// The call borrows its target and body, and `reply` borrows the answer, so copy them to keep
-/// them. Calls `reply` once on success; a failed call throws ``RPCError`` instead.
+/// Delivers calls to a server.
 public protocol RPCTransport: Sendable {
-    func send(_ call: sending RPCCall, reply: (Span<UInt8>) -> Void) async throws
+    /// Reads a call's reply.
+    associatedtype Reader: RPCReplyReader, ~Copyable
 
-    /// Delivers a call that returns an ``RPCStream``, and returns once the server has started it.
+    /// Delivers a call, and returns once the server has replied, or has started the stream it
+    /// replies with.
     ///
-    /// Throws ``RPCError`` when the call fails before its stream starts. The default throws
-    /// ``RPCError/Code/unimplemented``.
-    func stream(_ call: sending RPCCall) async throws -> sending any RPCStreamReader & ~Copyable
+    /// The call borrows its target and body, so copy them to keep them. Throws ``RPCError`` when
+    /// the call fails before it replies.
+    func call(_ call: sending RPCCall, expecting reply: RPCReplyKind) async throws -> sending Reader
 }
 
-extension RPCTransport {
-    public func stream(_ call: sending RPCCall) async throws -> sending any RPCStreamReader & ~Copyable {
-        throw RPCError.streamingUnsupported
-    }
+/// What a call's reply holds, as the method's return type says.
+public enum RPCReplyKind: Sendable {
+    /// One value, or none for `Void`.
+    case value
+    /// The values of an ``RPCStream``, as they come.
+    case stream
 }
 
-/// Reads the values of a running stream one at a time, in the task that iterates it.
+/// Reads a call's reply one value at a time, in the task that reads it: no value for `Void`, one
+/// for a result, and a stream's values as they come.
 ///
-/// Dropping it before the stream ends cancels the call.
-public protocol RPCStreamReader: ~Copyable {
-    /// Lends the next value, as JSON, to `element`. Returns `false` once the stream ends, and throws
-    /// ``RPCError`` when it fails. Rethrows what `element` throws.
-    mutating func next(_ element: (Span<UInt8>) throws -> Void) async throws -> Bool
+/// Dropping it before the reply ends cancels the call.
+public protocol RPCReplyReader: ~Copyable {
+    /// Lends the next value, as JSON, to `value`. Returns `false` once the reply ends, and throws
+    /// ``RPCError`` when it fails. Rethrows what `value` throws.
+    mutating func next(_ value: (Span<UInt8>) throws -> Void) async throws -> Bool
 }

@@ -49,23 +49,22 @@ public struct RPCStream<Element: JSONCodable & SendableMetatype>: AsyncSequence,
         }
     }
 
-    init(reading reader: consuming sending any RPCStreamReader & ~Copyable) {
+    init(reading reader: consuming sending any RPCReplyReader & ~Copyable) {
         source = .remote(ReaderSlot(reader))
     }
 
     public func makeAsyncIterator() -> AsyncIterator {
-        AsyncIterator(slot: ReaderSlot(reader()))
+        AsyncIterator(reader: IteratorReader(reader()))
     }
 
     /// Reads the stream in the iterating task.
     public struct AsyncIterator: AsyncIteratorProtocol {
         public typealias Failure = RPCError
 
-        /// Holds the reader, as a copyable iterator can't. Empty once the stream ends.
-        private let slot: ReaderSlot
+        private let reader: IteratorReader
 
-        fileprivate init(slot: ReaderSlot) {
-            self.slot = slot
+        fileprivate init(reader: IteratorReader) {
+            self.reader = reader
         }
 
         public mutating func next() async throws(RPCError) -> Element? {
@@ -73,16 +72,10 @@ public struct RPCStream<Element: JSONCodable & SendableMetatype>: AsyncSequence,
         }
 
         public mutating func next(isolation actor: isolated (any Actor)?) async throws(RPCError) -> Element? {
-            // Not put back once the stream ends or fails; dropping it cancels the call.
-            guard var reader = slot.take() else { return nil }
             do {
-                // Kept out of the reader's region, so the reader can go back into the slot.
-                var element = Disconnected<Element?>(nil)
-                guard try await reader.next({ _ = element.exchange(newValue: try Self.decode($0)) }) else {
-                    return nil
-                }
-                slot.put(reader)
-                return element.consume()
+                var element: Element?
+                guard try await reader.next({ element = try Self.decode($0) }) else { return nil }
+                return element
             } catch {
                 throw RPCError(streamFailure: error)
             }
@@ -102,7 +95,7 @@ public struct RPCStream<Element: JSONCodable & SendableMetatype>: AsyncSequence,
 /// a time: the task has to outlive each `next()`, so it can't be a child task.
 ///
 /// Dropping it cancels the task.
-struct PushedStreamReader: RPCStreamReader, ~Copyable {
+struct PushedStreamReader: RPCReplyReader, ~Copyable {
     private let handoff = Handoff()
     private let task: Task<Void, Never>
 
@@ -123,57 +116,69 @@ struct PushedStreamReader: RPCStreamReader, ~Copyable {
     }
 }
 
-/// Holds a reader that can't be copied for the copies of a stream or of its iterator, which need
-/// a reference to share it.
-final class ReaderSlot: Sendable {
-    private let reader: Mutex<(any RPCStreamReader & ~Copyable)?>
+/// Holds the reader for an iterator, which has to be copyable. Only the iterating task uses it.
+final class IteratorReader {
+    private var reader: (any RPCReplyReader & ~Copyable)?
 
-    init(_ reader: consuming sending any RPCStreamReader & ~Copyable) {
+    init(_ reader: consuming any RPCReplyReader & ~Copyable) {
+        self.reader = consume reader
+    }
+
+    /// Reads the next value. The reader is dropped once the stream ends or fails, which ends the
+    /// call, and `false` follows.
+    func next(_ value: (Span<UInt8>) throws -> Void) async throws -> Bool {
+        guard var reader = reader.take() else { return false }
+        guard try await reader.next(value) else { return false }
+        self.reader = consume reader
+        return true
+    }
+}
+
+/// Holds the reader of a stream a call returned, which the stream's copies share, until the
+/// stream is iterated.
+final class ReaderSlot: Sendable {
+    private let reader: Mutex<(any RPCReplyReader & ~Copyable)?>
+
+    init(_ reader: consuming sending any RPCReplyReader & ~Copyable) {
         self.reader = Mutex(reader)
     }
 
-    func take() -> sending (any RPCStreamReader & ~Copyable)? {
+    func take() -> sending (any RPCReplyReader & ~Copyable)? {
         // `withLock` has to leave the slot in a region of its own. Region checking sees that
         // when the reader is moved out whole, but not through `Optional.take()`.
-        reader.withLock { reader -> sending (any RPCStreamReader & ~Copyable)? in
+        reader.withLock { reader -> sending (any RPCReplyReader & ~Copyable)? in
             let taken = consume reader
             reader = nil
             return taken
         }
     }
-
-    func put(_ reader: consuming sending any RPCStreamReader & ~Copyable) {
-        // The closure can't send what it captures into the slot, so `Disconnected` carries it.
-        var carried = Disconnected(Optional(reader))
-        self.reader.withLock { $0 = carried.exchange(newValue: nil) }
-    }
 }
 
 extension RPCStream {
-    /// Runs the stream and lends each value, as JSON, to `write`. Throws what the stream fails
-    /// with, and rethrows what `write` throws.
-    func run(_ write: (Span<UInt8>) async throws -> Void) async throws {
+    /// Runs the stream and lends each value, as JSON, to `body`. Throws what the stream fails
+    /// with, and rethrows what `body` throws.
+    func forEachValue(_ body: (Span<UInt8>) async throws -> Void) async throws {
         switch source {
         case .local(let produce):
             try await produce { value in
                 let json = try NewJSONEncoder().encode(value)
-                try await write(json.span)
+                try await body(json.span)
             }
         case .remote:
             // A server passing on another server's stream.
             var reader = reader()
             var value: [UInt8] = []
             while try await reader.next({ value = Array(copying: $0) }) {
-                try await write(value.span)
+                try await body(value.span)
             }
         }
     }
 
     /// Reads the call's values, or runs the closure that writes them.
-    func reader() -> any RPCStreamReader & ~Copyable {
+    func reader() -> any RPCReplyReader & ~Copyable {
         switch source {
         case .local:
-            return PushedStreamReader(run)
+            return PushedStreamReader(forEachValue)
         case .remote(let slot):
             guard let reader = slot.take() else {
                 preconditionFailure("A stream returned by a remote call can be iterated only once.")
@@ -183,35 +188,17 @@ extension RPCStream {
     }
 }
 
-#if !hasFeature(Embedded)
-/// A distributed method's result that is a stream, so the result handler, which only sees the
-/// result's type at run time, can tell it apart.
-protocol RPCStreamResult {
-    /// The stream with its element type erased. What it fails with goes through `onError`.
-    func body(reporting onError: @escaping @Sendable (any Error) -> Void) -> RPCStreamBody
+/// A stream a method returned, as the server sees it: as JSON, with its element type erased.
+///
+/// The result handler only learns a method's return type at run time, so it tells a stream apart
+/// by casting to this.
+protocol RPCEncodedStream: Sendable {
+    /// Runs the stream and lends each value, as JSON, to `body`. Throws what the stream fails
+    /// with, and rethrows what `body` throws.
+    func forEachValue(_ body: (Span<UInt8>) async throws -> Void) async throws
 }
 
-extension RPCStream: RPCStreamResult {
-    func body(reporting onError: @escaping @Sendable (any Error) -> Void) -> RPCStreamBody {
-        RPCStreamBody { write in
-            var writeFailed = false
-            do {
-                try await run { value in
-                    do {
-                        try await write(value)
-                    } catch {
-                        writeFailed = true
-                        throw error
-                    }
-                }
-                return nil
-            } catch where !writeFailed {
-                return RPCError(reporting: error, to: onError)
-            }
-        }
-    }
-}
-#endif
+extension RPCStream: RPCEncodedStream {}
 
 /// Only so a distributed method can return it: its values travel apart from the result.
 extension RPCStream: JSONCodable {

@@ -116,18 +116,6 @@ extension Generics {
     static var serviceName: String { "generics" }
 }
 
-/// Calls the server in-process, with the note bound as a task-local the way host middleware would.
-private struct Loopback: RPCTransport {
-    let server: RPCServer
-    var note: String?
-
-    func send(_ call: sending RPCCall, reply: (Span<UInt8>) -> Void) async throws {
-        try await CallNote.$current.withValue(note) {
-            try await InProcessTransport(server: server).call(call, reply: reply)
-        }
-    }
-}
-
 /// Answers with the server's whole response.
 private final class HTTPLoopback: RPCHTTPExecutor {
     let server: RPCServer
@@ -156,9 +144,9 @@ private struct RecordedCall {
 private actor Recorder: RPCTransport {
     private(set) var calls: [RecordedCall] = []
 
-    nonisolated func send(_ call: sending RPCCall, reply: (Span<UInt8>) -> Void) async {
+    nonisolated func call(_ call: sending RPCCall, expecting reply: RPCReplyKind) async -> sending OneValue {
         await record(RecordedCall(actorID: call.actorID, target: String(copying: call.target), body: Array(copying: call.body)))
-        reply(Array(#""reply""#.utf8).span)
+        return OneValue(Array(#""reply""#.utf8))
     }
 
     private func record(_ call: RecordedCall) {
@@ -175,8 +163,31 @@ private func noteServer(
     return server
 }
 
-private func remoteNotes(note: String? = nil) -> $Notes {
-    RPCClient(transport: Loopback(server: noteServer(), note: note)).resolve($Notes.self)
+/// Replies with one value.
+private struct OneValue: RPCReplyReader {
+    var json: [UInt8]?
+
+    init(_ json: [UInt8]) {
+        self.json = json
+    }
+
+    mutating func next(_ value: (Span<UInt8>) throws -> Void) async throws -> Bool {
+        guard let json = json.take() else { return false }
+        try value(json.span)
+        return true
+    }
+}
+
+private func remoteNotes() -> $Notes {
+    RPCClient(server: noteServer()).resolve($Notes.self)
+}
+
+/// Calls a server in the same process, and copies the value it replies with.
+private func reply(from server: RPCServer, to call: sending RPCCall) async throws -> [UInt8] {
+    var reader = try await InProcessTransport(server: server).call(call, expecting: .value)
+    var reply: [UInt8] = []
+    _ = try await reader.next { reply = Array(copying: $0) }
+    return reply
 }
 
 private func recordedCall(_ call: (any Notes) async throws -> Void) async throws -> RecordedCall {
@@ -191,11 +202,10 @@ private func echoCall() async throws -> RecordedCall {
 
 private func result(of call: RecordedCall, body: String) async -> Result<[UInt8], RPCError> {
     let body = Array(body.utf8)
-    var reply: [UInt8] = []
     do {
-        try await InProcessTransport(server: noteServer())
-            .send(RPCCall(actorID: call.actorID, target: call.target.utf8Span, body: body.span)) { reply = Array(copying: $0) }
-        return .success(reply)
+        return .success(
+            try await reply(from: noteServer(), to: RPCCall(actorID: call.actorID, target: call.target.utf8Span, body: body.span))
+        )
     } catch {
         return .failure(error as? RPCError ?? .opaque)
     }
@@ -311,8 +321,10 @@ func stringsRoundTrip(text: String) async throws {
     var call = try await echoCall()
     call.target = call.target.replacing("4echo", with: "4ecko")
     await #expect(throws: RPCError.unknownMethod) {
-        try await InProcessTransport(server: noteServer { error in seen.withLock { $0.append("\(error)") } })
-            .send(RPCCall(actorID: call.actorID, target: call.target.utf8Span, body: call.body.span)) { _ in }
+        _ = try await reply(
+            from: noteServer { error in seen.withLock { $0.append("\(error)") } },
+            to: RPCCall(actorID: call.actorID, target: call.target.utf8Span, body: call.body.span)
+        )
     }
     #expect(seen.withLock { $0.count } == 1)
 }
@@ -348,6 +360,7 @@ func malformedBodyIsAnInvalidArgument(body: String) async throws {
     #expect(request.path?.hasPrefix("/rpc/note/") == true)
     #expect(request.headerFields[.authorization] == "Bearer x")
     #expect(request.headerFields[.contentType] == "application/json")
+    #expect(request.headerFields[.accept] == "application/json")
 }
 
 @Test func httpRoundTripKeepsErrors() async throws {
@@ -443,7 +456,9 @@ func respondAcceptsJSONContentTypes(contentType: String) async throws {
 // MARK: - Actors
 
 @Test func taskLocalContextReachesTheDistributedMethod() async throws {
-    #expect(try await remoteNotes(note: "from-the-host").read() == "from-the-host")
+    let notes = remoteNotes()
+    let read = try await CallNote.$current.withValue("from-the-host") { try await notes.read() }
+    #expect(read == "from-the-host")
 }
 
 @Test func servedActorIsNewForEachCall() async throws {
