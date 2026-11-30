@@ -124,7 +124,7 @@ private func runtimeName(_ target: UTF8Span) -> String {
 }
 
 /// Calls a server in the same process, and reads its reply as it would come over HTTP: a value
-/// straight from the encoder's buffer, a stream's lines as they are read.
+/// straight from the encoder's buffer, a stream as the server writes it, heartbeats included.
 struct InProcessTransport: RPCTransport {
     let server: RPCServer
 
@@ -138,9 +138,39 @@ struct InProcessTransport: RPCTransport {
             return ValueBody(json: nil)
         case .stream(let stream):
             guard reply == .stream else { throw RPCError.mismatchedCall }
-            return stream.body(callerError: server.callerError(for:))
+            return StreamBody(stream, server: server)
         case .failure(let error):
             throw error
+        }
+    }
+
+    /// Reads a stream's body as the server writes it for HTTP, in a task of its own: each chunk
+    /// waits until it is read. Dropping it stops the stream.
+    struct StreamBody: RPCBodyReader {
+        private let chunks: Channel<[UInt8]>
+        private let writer: ScopedTask
+
+        init(_ stream: any RPCEncodedStream, server: RPCServer) {
+            let chunks = Channel<[UInt8]>()
+            self.chunks = chunks
+            writer = ScopedTask {
+                do {
+                    try await stream.write(
+                        waitForHeartbeat: server.waitForHeartbeat,
+                        callerError: server.callerError(for:),
+                        to: { try await chunks.send([UInt8](copying: $0)) }
+                    )
+                    chunks.finish()
+                } catch {
+                    chunks.finish(throwing: error)
+                }
+            }
+        }
+
+        mutating func next(_ chunk: (Span<UInt8>) throws -> Void) async throws -> Bool {
+            guard let bytes = try await chunks.next() else { return false }
+            try chunk(bytes.span)
+            return true
         }
     }
 

@@ -16,9 +16,6 @@ protocol RPCEncodedStream: Sendable {
         callerError: @escaping @Sendable (any Error) -> RPCError,
         to chunk: (Span<UInt8>) async throws -> Void
     ) async throws
-
-    /// The stream's JSON Lines, each made as it is read, for a client in the same process.
-    func body(callerError: @escaping @Sendable (any Error) -> RPCError) -> any RPCBodyReader & ~Copyable
 }
 
 extension RPCStream: RPCEncodedStream {
@@ -51,10 +48,6 @@ extension RPCStream: RPCEncodedStream {
             group.cancelAll()
         }
     }
-
-    func body(callerError: @escaping @Sendable (any Error) -> RPCError) -> any RPCBodyReader & ~Copyable {
-        StreamBody(values: makeAsyncIterator(), callerError: callerError)
-    }
 }
 
 /// Reads a stream's next line in a child task. Only one task runs it at a time, and the parent
@@ -73,20 +66,6 @@ private struct ReadLine: @unchecked Sendable {
 private func beat(after wait: @Sendable () async throws -> Void) async throws -> Bool {
     try await wait()
     return false
-}
-
-/// Makes a stream's lines as they are read.
-private struct StreamBody<Element: JSONCodable>: RPCBodyReader {
-    var values: RPCStream<Element>.AsyncIterator
-    let callerError: @Sendable (any Error) -> RPCError
-    var ended = false
-
-    mutating func next(_ chunk: (Span<UInt8>) throws -> Void) async throws -> Bool {
-        guard !ended else { return false }
-        let line = await JSONLine.next(of: &values, callerError: callerError)
-        ended = try await !line.write(to: { try chunk($0) }, callerError: callerError)
-        return true
-    }
 }
 
 extension JSONLine {

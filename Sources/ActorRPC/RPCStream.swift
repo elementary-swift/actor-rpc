@@ -123,7 +123,7 @@ extension RPCError {
 }
 
 /// A task that is cancelled once nothing holds it anymore.
-private final class ScopedTask {
+final class ScopedTask {
     private let task: Task<Void, Never>
 
     init(_ operation: sending @escaping @isolated(any) () async -> Void) {
@@ -138,7 +138,7 @@ private final class ScopedTask {
 /// Hands values from one task to another, in the shape of `AsyncChannel` from
 /// swift-async-algorithms: `send` returns once its value is read. Unlike there, `send` throws
 /// `CancellationError` once the reader is cancelled, or its task is, so a producer stops.
-private final class Channel<Element: Sendable>: Sendable {
+final class Channel<Element: Sendable>: Sendable {
     private struct State {
         var element: Element?
         /// The sender, waiting until `element` is read.

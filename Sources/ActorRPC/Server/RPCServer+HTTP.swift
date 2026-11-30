@@ -79,7 +79,7 @@ extension RPCServer {
 
 extension RPCServer {
     /// Waits for the next heartbeat; `nil` sends none.
-    fileprivate var waitForHeartbeat: (@Sendable () async throws -> Void)? {
+    var waitForHeartbeat: (@Sendable () async throws -> Void)? {
         heartbeat.map { interval in { @Sendable in try await Task.sleep(for: interval) } }
     }
 }
