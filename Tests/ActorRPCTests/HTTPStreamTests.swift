@@ -47,36 +47,41 @@ final class StreamingLoopback: RPCHTTPExecutor {
         requests.withLock { $0.append(request) }
         let response = await server.response(to: request, body: body)
         let head = response.head
-        let pipe = Handoff<GrowableEncodingBytes>()
+        let (chunks, pipe) = AsyncThrowingStream<[UInt8], any Error>.makeStream()
         let task = Task { [chunkSize] in
-            try await response.body.write { bytes in
-                var start = 0
-                while start < bytes.count {
-                    let end = min(bytes.count, start + (chunkSize ?? bytes.count))
-                    try await pipe.put(GrowableEncodingBytes(copying: bytes.extracting(start..<end)))
-                    start = end
+            do {
+                try await response.body.write { bytes in
+                    var start = 0
+                    while start < bytes.count {
+                        let end = min(bytes.count, start + (chunkSize ?? bytes.count))
+                        guard case .enqueued = pipe.yield(Array(copying: bytes.extracting(start..<end))) else {
+                            throw CancellationError()
+                        }
+                        start = end
+                    }
                 }
+                pipe.finish()
+            } catch {
+                pipe.finish(throwing: error)
             }
-            pipe.finish(throwing: nil)
         }
-        return RPCHTTPResponse(head: head, body: PipeReader(pipe: pipe, task: task))
+        return RPCHTTPResponse(head: head, body: PipeReader(chunks: chunks.makeAsyncIterator(), task: task))
     }
 }
 
 /// Cancels the server's response once released, like a closed connection.
 struct PipeReader: RPCBodyReader, ~Copyable {
-    let pipe: Handoff<GrowableEncodingBytes>
-    let task: Task<Void, any Error>
+    var chunks: AsyncThrowingStream<[UInt8], any Error>.Iterator
+    let task: Task<Void, Never>
 
     mutating func next(_ chunk: (Span<UInt8>) throws -> Void) async throws -> Bool {
-        guard let bytes = try await pipe.take() else { return false }
+        guard let bytes = try await chunks.next(isolation: #isolation) else { return false }
         try chunk(bytes.span)
         return true
     }
 
     deinit {
         task.cancel()
-        pipe.close()
     }
 }
 

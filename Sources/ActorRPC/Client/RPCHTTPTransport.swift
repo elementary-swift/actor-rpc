@@ -23,22 +23,6 @@ public struct RPCHTTPResponse<Reader: RPCBodyReader & ~Copyable>: ~Copyable {
     }
 }
 
-/// Reads a body chunk by chunk, in the task that reads it.
-public protocol RPCBodyReader: ~Copyable {
-    /// Lends the next chunk to `chunk`. Returns `false` once the body has ended. Rethrows what
-    /// `chunk` throws.
-    mutating func next(_ chunk: (Span<UInt8>) throws -> Void) async throws -> Bool
-}
-
-extension RPCBodyReader where Self: ~Copyable {
-    /// Reads the rest of the body into one buffer.
-    mutating func readToEnd() async throws -> UniqueArray<UInt8> {
-        var bytes = UniqueArray<UInt8>()
-        while try await next({ bytes.append(copying: $0) }) {}
-        return bytes
-    }
-}
-
 /// Delivers calls over HTTP: `POST <basePath>/<serviceName>/<target>`, with the JSON array of the
 /// arguments as the body.
 ///
@@ -73,7 +57,7 @@ public struct RPCHTTPTransport<Executor: RPCHTTPExecutor>: RPCTransport {
     public func call(
         _ call: sending RPCCall,
         expecting reply: RPCReplyKind
-    ) async throws -> sending any RPCReplyReader & ~Copyable {
+    ) async throws -> sending any RPCBodyReader & ~Copyable {
         let request = try await request(for: call, expecting: reply)
         let response = try await executor.perform(request, body: call.body)
         let status = response.head.status
@@ -82,10 +66,7 @@ public struct RPCHTTPTransport<Executor: RPCHTTPExecutor>: RPCTransport {
             let bytes = try await body.readToEnd()
             throw RPCError(status, body: bytes.span)
         }
-        switch reply {
-        case .value: return ValueReader(body)
-        case .stream: return JSONLinesReader(body)
-        }
+        return body
     }
 
     private func request(for call: borrowing RPCCall, expecting reply: RPCReplyKind) async throws -> HTTPRequest {
@@ -103,23 +84,6 @@ public struct RPCHTTPTransport<Executor: RPCHTTPExecutor>: RPCTransport {
             path: options.basePath + call.path,
             headerFields: headerFields
         )
-    }
-
-    /// Reads a value reply: the whole body is the value, and an empty one is none, as for `Void`.
-    struct ValueReader: RPCReplyReader, ~Copyable {
-        private var body: Executor.Reader?
-
-        fileprivate init(_ body: consuming Executor.Reader) {
-            self.body = Optional(body)
-        }
-
-        mutating func next(_ value: (Span<UInt8>) throws -> Void) async throws -> Bool {
-            guard var body = body.take() else { return false }
-            let json = try await body.readToEnd()
-            guard !json.isEmpty else { return false }
-            try value(json.span)
-            return true
-        }
     }
 }
 

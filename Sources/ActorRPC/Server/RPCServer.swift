@@ -89,32 +89,9 @@ public struct RPCServer: Sendable {
         }
     }
 
-    /// Runs a stream a call returned and hands each value to `body`, as `[<value>]`. Returns what
-    /// the stream failed with, as its caller sees it, or `nil` once it ends. Throws only what
-    /// `body` throws, e.g. once the client is gone.
-    func forEachValue(
-        of stream: any RPCEncodedStream,
-        _ body: (consuming GrowableEncodingBytes) async throws -> Void
-    ) async throws -> RPCError? {
-        var bodyFailed = false
-        do {
-            try await stream.forEachValue { value in
-                do {
-                    try await body(value)
-                } catch {
-                    bodyFailed = true
-                    throw error
-                }
-            }
-            return nil
-        } catch where !bodyFailed {
-            return callerError(for: error)
-        }
-    }
-
     /// What the caller sees of an error a call or its stream failed with. The details of an error
     /// that isn't meant for the caller go to `onError` only.
-    private func callerError(for error: any Error) -> RPCError {
+    func callerError(for error: any Error) -> RPCError {
         switch error {
         case let error as any RPCErrorConvertible:
             return error.rpcError
@@ -146,49 +123,34 @@ private func runtimeName(_ target: UTF8Span) -> String {
     return name
 }
 
-/// Calls a server in the same process.
+/// Calls a server in the same process, and reads its reply as it would come over HTTP: a value
+/// straight from the encoder's buffer, a stream's lines as they are read.
 struct InProcessTransport: RPCTransport {
     let server: RPCServer
 
-    func call(_ call: sending RPCCall, expecting reply: RPCReplyKind) async throws -> sending any RPCReplyReader & ~Copyable {
-        try Reader(await server.reply(to: call), expecting: reply, server: server)
+    func call(_ call: sending RPCCall, expecting reply: RPCReplyKind) async throws -> sending any RPCBodyReader & ~Copyable {
+        switch await server.reply(to: call) {
+        case .value(let json):
+            guard reply == .value else { throw RPCError.mismatchedCall }
+            return ValueBody(json: json)
+        case .void:
+            guard reply == .value else { throw RPCError.mismatchedCall }
+            return ValueBody(json: nil)
+        case .stream(let stream):
+            guard reply == .stream else { throw RPCError.mismatchedCall }
+            return stream.body(callerError: server.callerError(for:))
+        case .failure(let error):
+            throw error
+        }
     }
 
-    /// Reads a reply the server made in the same process: a value straight from the encoder's
-    /// buffer, a stream as it runs.
-    struct Reader: RPCReplyReader, ~Copyable {
-        private var value: GrowableEncodingBytes?
-        private var stream: PushedStreamReader?
+    /// Lends a value's JSON once, or nothing for `Void`.
+    struct ValueBody: RPCBodyReader, ~Copyable {
+        var json: GrowableEncodingBytes?
 
-        init(_ reply: consuming RPCReply, expecting kind: RPCReplyKind, server: RPCServer) throws {
-            switch consume reply {
-            case .value(let json):
-                guard kind == .value else { throw RPCError.mismatchedCall }
-                value = consume json
-                stream = nil
-            case .void:
-                guard kind == .value else { throw RPCError.mismatchedCall }
-                value = nil
-                stream = nil
-            case .stream(let encoded):
-                guard kind == .stream else { throw RPCError.mismatchedCall }
-                value = nil
-                stream = PushedStreamReader { write in
-                    if let failure = try await server.forEachValue(of: encoded, write) { throw failure }
-                }
-            case .failure(let error):
-                throw error
-            }
-        }
-
-        mutating func next(_ value: (Span<UInt8>) throws -> Void) async throws -> Bool {
-            if let json = self.value.take() {
-                try value(json.span)
-                return true
-            }
-            guard var stream = stream.take() else { return false }
-            guard try await stream.next(value) else { return false }
-            self.stream = consume stream
+        mutating func next(_ chunk: (Span<UInt8>) throws -> Void) async throws -> Bool {
+            guard let json = json.take() else { return false }
+            try chunk(json.span)
             return true
         }
     }

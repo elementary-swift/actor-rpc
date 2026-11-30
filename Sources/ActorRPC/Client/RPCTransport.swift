@@ -1,14 +1,15 @@
 /// Delivers calls to a server.
 public protocol RPCTransport: Sendable {
     /// Delivers a call, and returns once the server has replied, or has started the stream it
-    /// replies with, with the reader for that reply.
+    /// replies with, with the reply's body: the JSON of a value, empty for none, or a stream's
+    /// JSON Lines as they come.
     ///
     /// The call borrows its target and body, so copy them to keep them. Throws ``RPCError`` when
-    /// the call fails before it replies.
+    /// the call fails before it replies. Dropping the body before it ends cancels the call.
     func call(
         _ call: sending RPCCall,
         expecting reply: RPCReplyKind
-    ) async throws -> sending any RPCReplyReader & ~Copyable
+    ) async throws -> sending any RPCBodyReader & ~Copyable
 }
 
 /// What a call's reply holds, as the method's return type says.
@@ -19,13 +20,18 @@ public enum RPCReplyKind: Sendable {
     case stream
 }
 
-/// Reads a call's reply one value at a time, in the task that reads it: no value for `Void`, one
-/// for a result, and a stream's values as they come.
-///
-/// A stream's values come as `[<value>]`, the way JSON Lines carries them, so a line is lent as it
-/// is. Dropping the reader before the reply ends cancels the call.
-public protocol RPCReplyReader: ~Copyable {
-    /// Lends the next value, as JSON, to `value`. Returns `false` once the reply ends, and throws
-    /// ``RPCError`` when it fails. Rethrows what `value` throws.
-    mutating func next(_ value: (Span<UInt8>) throws -> Void) async throws -> Bool
+/// Reads a body chunk by chunk, in the task that reads it.
+public protocol RPCBodyReader: ~Copyable {
+    /// Lends the next chunk to `chunk`. Returns `false` once the body has ended. Rethrows what
+    /// `chunk` throws.
+    mutating func next(_ chunk: (Span<UInt8>) throws -> Void) async throws -> Bool
+}
+
+extension RPCBodyReader where Self: ~Copyable {
+    /// Reads the rest of the body into one buffer.
+    mutating func readToEnd() async throws -> UniqueArray<UInt8> {
+        var bytes = UniqueArray<UInt8>()
+        while try await next({ bytes.append(copying: $0) }) {}
+        return bytes
+    }
 }

@@ -144,9 +144,9 @@ private struct RecordedCall {
 private actor Recorder: RPCTransport {
     private(set) var calls: [RecordedCall] = []
 
-    nonisolated func call(_ call: sending RPCCall, expecting reply: RPCReplyKind) async -> sending any RPCReplyReader & ~Copyable {
+    nonisolated func call(_ call: sending RPCCall, expecting reply: RPCReplyKind) async -> sending any RPCBodyReader & ~Copyable {
         await record(RecordedCall(actorID: call.actorID, target: String(copying: call.target), body: Array(copying: call.body)))
-        return OneValue(Array(#""reply""#.utf8))
+        return ChunkReader([Array(#""reply""#.utf8)])
     }
 
     private func record(_ call: RecordedCall) {
@@ -163,30 +163,15 @@ private func noteServer(
     return server
 }
 
-/// Replies with one value.
-private struct OneValue: RPCReplyReader {
-    var json: [UInt8]?
-
-    init(_ json: [UInt8]) {
-        self.json = json
-    }
-
-    mutating func next(_ value: (Span<UInt8>) throws -> Void) async throws -> Bool {
-        guard let json = json.take() else { return false }
-        try value(json.span)
-        return true
-    }
-}
-
 private func remoteNotes() -> $Notes {
     RPCClient(server: noteServer()).resolve($Notes.self)
 }
 
 /// Calls a server in the same process, and copies the value it replies with.
 private func reply(from server: RPCServer, to call: sending RPCCall) async throws -> [UInt8] {
-    var reader = try await InProcessTransport(server: server).call(call, expecting: .value)
+    var body = try await InProcessTransport(server: server).call(call, expecting: .value)
     var reply: [UInt8] = []
-    _ = try await reader.next { reply = Array(copying: $0) }
+    while try await body.next({ reply += Array(copying: $0) }) {}
     return reply
 }
 

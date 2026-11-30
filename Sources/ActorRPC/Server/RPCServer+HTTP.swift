@@ -71,42 +71,16 @@ extension RPCServer {
                 guard !bytes.isEmpty else { return }
                 try await chunk(bytes.span)
             case .stream(let stream, let server):
-                try await server.write(stream, chunk)
+                try await stream.write(waitForHeartbeat: server.waitForHeartbeat, callerError: server.callerError(for:), to: chunk)
             }
         }
     }
 }
 
 extension RPCServer {
-    /// Writes a stream's lines as its values come, and a heartbeat line while none do.
-    fileprivate func write(_ stream: any RPCEncodedStream, _ chunk: (Span<UInt8>) async throws -> Void) async throws {
-        guard let heartbeat else {
-            try await lines(of: stream) { try await $0.write(to: chunk) }
-            return
-        }
-        // The stream makes its lines in a child task, so a heartbeat can go out while it waits
-        // for a value.
-        let lines = Handoff<JSONLine>(pulse: { .heartbeat })
-        try await withThrowingTaskGroup { group in
-            group.addTask { await lines.produce { try await self.lines(of: stream, $0) } }
-            group.addTask {
-                while (try? await Task.sleep(for: heartbeat)) != nil { lines.pulse() }
-            }
-            while let line = try await lines.take() {
-                try await line.write(to: chunk)
-            }
-            group.cancelAll()
-        }
-    }
-
-    /// Hands `line` the lines of a stream: one for each value, then one for its end or failure.
-    private func lines(of stream: any RPCEncodedStream, _ line: (consuming JSONLine) async throws -> Void) async throws {
-        let failure = try await forEachValue(of: stream) { try await line(.value($0)) }
-        if let failure {
-            try await line(.failure(failure))
-        } else {
-            try await line(.end)
-        }
+    /// Waits for the next heartbeat; `nil` sends none.
+    fileprivate var waitForHeartbeat: (@Sendable () async throws -> Void)? {
+        heartbeat.map { interval in { @Sendable in try await Task.sleep(for: interval) } }
     }
 }
 

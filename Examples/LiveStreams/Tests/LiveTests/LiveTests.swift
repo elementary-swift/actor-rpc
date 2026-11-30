@@ -30,10 +30,10 @@ private func live() -> any Live {
     #expect(try await second.next() == 0)
 
     try await live.click()
-    try await live.click()
     #expect(try await first.next() == 1)
-    #expect(try await first.next() == 2)
     #expect(try await second.next() == 1)
+    try await live.click()
+    #expect(try await first.next() == 2)
     #expect(try await second.next() == 2)
 }
 

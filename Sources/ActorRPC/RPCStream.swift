@@ -27,45 +27,57 @@ import Synchronization
 ///
 /// It fails with what the method throws while producing, ``RPCError/Code/cancelled`` when the
 /// iterating task is cancelled, and ``RPCError/Code/unavailable`` when the connection breaks.
-public struct RPCStream<Element: JSONCodable & SendableMetatype>: AsyncSequence, Sendable {
+public struct RPCStream<Element: JSONCodable>: AsyncSequence, Sendable {
     public typealias Failure = RPCError
 
-    enum Source: Sendable {
-        case local(@Sendable (_ write: (Element) async throws -> Void) async throws -> Void)
-        case remote(ReaderSlot)
-    }
-
-    let source: Source
-
-    /// A stream whose values `produce` writes. Each `write` waits until the value is sent.
-    public init(_ produce: @escaping @Sendable (_ write: (Element) async throws -> Void) async throws -> Void) {
-        source = .local(produce)
-    }
+    /// Starts the sequence, and returns what reads its next value.
+    private let start: @Sendable () -> () async throws -> Element?
 
     /// A stream of the values of `elements`.
-    public init<Elements: AsyncSequence & Sendable>(_ elements: Elements) where Elements.Element == Element {
-        source = .local { write in
-            for try await element in elements { try await write(element) }
+    public init<Elements: AsyncSequence & Sendable>(
+        _ elements: Elements
+    ) where Elements.Element == Element, Element: SendableMetatype {
+        start = {
+            var iterator = elements.makeAsyncIterator()
+            return { try await iterator.next(isolation: #isolation) }
         }
     }
 
-    init(reading reader: consuming sending any RPCReplyReader & ~Copyable) {
-        source = .remote(ReaderSlot(reader))
+    /// A stream whose values `produce` writes. It runs in a task of its own once the stream is
+    /// read, and each `write` waits until its value is taken, so a slow reader slows it down.
+    ///
+    /// `write` throws `CancellationError` once the stream is no longer read, e.g. when the client
+    /// leaves.
+    public init(
+        _ produce: @escaping @Sendable (_ write: (Element) async throws -> Void) async throws -> Void
+    ) where Element: Sendable {
+        start = {
+            let channel = Channel<Element>()
+            let producer = ScopedTask {
+                do {
+                    try await produce(channel.send)
+                    channel.finish()
+                } catch {
+                    channel.finish(throwing: error)
+                }
+            }
+            return {
+                // Held while the stream is read: dropping it cancels the producer.
+                _ = producer
+                return try await channel.next()
+            }
+        }
     }
 
     public func makeAsyncIterator() -> AsyncIterator {
-        AsyncIterator(reader: IteratorReader(reader()))
+        AsyncIterator(read: start())
     }
 
-    /// Reads the stream in the iterating task.
     public struct AsyncIterator: AsyncIteratorProtocol {
         public typealias Failure = RPCError
 
-        private let reader: IteratorReader
-
-        fileprivate init(reader: IteratorReader) {
-            self.reader = reader
-        }
+        /// Reads the next value, and throws what the sequence throws, as the server needs it.
+        let read: () async throws -> Element?
 
         public mutating func next() async throws(RPCError) -> Element? {
             try await next(isolation: nil)
@@ -73,131 +85,13 @@ public struct RPCStream<Element: JSONCodable & SendableMetatype>: AsyncSequence,
 
         public mutating func next(isolation actor: isolated (any Actor)?) async throws(RPCError) -> Element? {
             do {
-                var element: Element?
-                guard try await reader.next({ element = try Self.decode($0) }) else { return nil }
-                return element
+                return try await read()
             } catch {
                 throw RPCError(streamFailure: error)
             }
         }
-
-        /// Decodes a value, which comes as `[<value>]`.
-        private static func decode(_ json: Span<UInt8>) throws(RPCError) -> Element {
-            do {
-                return try NewJSONDecoder().decode(InlineArray<1, Element>.self, from: json.bytes)[0]
-            } catch {
-                throw .malformedResponse
-            }
-        }
     }
 }
-
-/// Runs a stream that writes its values in a task of its own, so `for await` can read them one at
-/// a time: the task has to outlive each `next()`, so it can't be a child task.
-///
-/// Dropping it cancels the task.
-struct PushedStreamReader: RPCReplyReader, ~Copyable {
-    private let handoff = Handoff<GrowableEncodingBytes>()
-    private let task: Task<Void, Never>
-
-    init(_ produce: sending @escaping (_ value: (consuming GrowableEncodingBytes) async throws -> Void) async throws -> Void) {
-        let handoff = handoff
-        task = Task { await handoff.produce(produce) }
-    }
-
-    deinit {
-        task.cancel()
-        handoff.close()
-    }
-
-    mutating func next(_ element: (Span<UInt8>) throws -> Void) async throws -> Bool {
-        guard let value = try await handoff.take() else { return false }
-        try element(value.span)
-        return true
-    }
-}
-
-/// Holds the reader for an iterator, which has to be copyable. Only the iterating task uses it.
-final class IteratorReader {
-    private var reader: (any RPCReplyReader & ~Copyable)?
-
-    init(_ reader: consuming any RPCReplyReader & ~Copyable) {
-        self.reader = consume reader
-    }
-
-    /// Reads the next value. The reader is dropped once the stream ends or fails, which ends the
-    /// call, and `false` follows.
-    func next(_ value: (Span<UInt8>) throws -> Void) async throws -> Bool {
-        guard var reader = reader.take() else { return false }
-        guard try await reader.next(value) else { return false }
-        self.reader = consume reader
-        return true
-    }
-}
-
-/// Holds the reader of a stream a call returned, which the stream's copies share, until the
-/// stream is iterated.
-final class ReaderSlot: Sendable {
-    private let reader: Mutex<(any RPCReplyReader & ~Copyable)?>
-
-    init(_ reader: consuming sending any RPCReplyReader & ~Copyable) {
-        self.reader = Mutex(reader)
-    }
-
-    func take() -> sending (any RPCReplyReader & ~Copyable)? {
-        // `withLock` has to leave the slot in a region of its own. Region checking sees that
-        // when the reader is moved out whole, but not through `Optional.take()`.
-        reader.withLock { reader -> sending (any RPCReplyReader & ~Copyable)? in
-            let taken = consume reader
-            reader = nil
-            return taken
-        }
-    }
-}
-
-extension RPCStream {
-    func forEachValue(_ body: (consuming GrowableEncodingBytes) async throws -> Void) async throws {
-        switch source {
-        case .local(let produce):
-            try await produce { value in
-                let one: InlineArray<1, Element> = [value]
-                try await body(try NewJSONEncoder().encode(one))
-            }
-        case .remote:
-            // A server passing on another server's stream, whose values already come as `[<value>]`.
-            var reader = reader()
-            var value: GrowableEncodingBytes?
-            while try await reader.next({ value = GrowableEncodingBytes(copying: $0) }) {
-                try await body(value.take()!)
-            }
-        }
-    }
-
-    /// Reads the call's values, or runs the closure that writes them.
-    func reader() -> any RPCReplyReader & ~Copyable {
-        switch source {
-        case .local:
-            return PushedStreamReader(forEachValue)
-        case .remote(let slot):
-            guard let reader = slot.take() else {
-                preconditionFailure("A stream returned by a remote call can be iterated only once.")
-            }
-            return reader
-        }
-    }
-}
-
-/// A stream a method returned, as the server sees it: as JSON, with its element type erased.
-///
-/// The result handler only learns a method's return type at run time, so it tells a stream apart
-/// by casting to this.
-protocol RPCEncodedStream: Sendable {
-    /// Runs the stream and hands each value to `body` as JSON, as `[<value>]` the way every
-    /// transport carries it. Throws what the stream fails with, and rethrows what `body` throws.
-    func forEachValue(_ body: (consuming GrowableEncodingBytes) async throws -> Void) async throws
-}
-
-extension RPCStream: RPCEncodedStream {}
 
 /// Only so a distributed method can return it: its values travel apart from the result.
 extension RPCStream: JSONCodable {
@@ -225,5 +119,114 @@ extension RPCError {
             self.init(.unavailable, "The stream was interrupted: \(error)")
             #endif
         }
+    }
+}
+
+/// A task that is cancelled once nothing holds it anymore.
+private final class ScopedTask {
+    private let task: Task<Void, Never>
+
+    init(_ operation: sending @escaping @isolated(any) () async -> Void) {
+        task = Task(operation: operation)
+    }
+
+    deinit {
+        task.cancel()
+    }
+}
+
+/// Hands values from one task to another, in the shape of `AsyncChannel` from
+/// swift-async-algorithms: `send` returns once its value is read. Unlike there, `send` throws
+/// `CancellationError` once the reader is cancelled, or its task is, so a producer stops.
+private final class Channel<Element: Sendable>: Sendable {
+    private struct State {
+        var element: Element?
+        /// The sender, waiting until `element` is read.
+        var sender: CheckedContinuation<Void, any Error>?
+        /// The reader, waiting for an element or the end.
+        var reader: CheckedContinuation<Void, Never>?
+        /// Set once finished; `nil` inside means without an error.
+        var end: (any Error)??
+        var isClosed = false
+
+        var isReady: Bool {
+            element != nil || end != nil || isClosed
+        }
+    }
+
+    private let state = Mutex(State())
+
+    // A continuation is resumed only once the lock is released: resuming one waits for its task's
+    // own lock, which cancelling that task holds while it runs `close()`.
+
+    /// Waits until `element` is read. Throws `CancellationError` once the channel is closed.
+    func send(_ element: Element) async throws {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (sender: CheckedContinuation<Void, any Error>) in
+                let (isClosed, reader) = state.withLock { state -> (Bool, CheckedContinuation<Void, Never>?) in
+                    guard !state.isClosed else { return (true, nil) }
+                    state.element = .some(element)
+                    state.sender = sender
+                    return (false, state.reader.take())
+                }
+                if isClosed {
+                    sender.resume(throwing: CancellationError())
+                } else {
+                    reader?.resume()
+                }
+            }
+        } onCancel: {
+            close()
+        }
+    }
+
+    /// Ends the elements, after the one waiting to be read.
+    func finish(throwing error: (any Error)? = nil) {
+        let reader = state.withLock { state in
+            state.end = .some(error)
+            return state.reader.take()
+        }
+        reader?.resume()
+    }
+
+    /// The next element, or `nil` once finished. Rethrows what it finished with, and throws
+    /// `CancellationError` once closed.
+    func next() async throws -> Element? {
+        while true {
+            let (next, sender) = state.withLock {
+                state -> (Result<Element?, any Error>?, CheckedContinuation<Void, any Error>?) in
+                if let element = state.element.take() {
+                    return (.success(.some(element)), state.sender.take())
+                }
+                if let end = state.end {
+                    return (end.map { .failure($0) } ?? .success(nil), nil)
+                }
+                return (state.isClosed ? .failure(CancellationError()) : nil, nil)
+            }
+            sender?.resume()
+            if let next { return try next.get() }
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (reader: CheckedContinuation<Void, Never>) in
+                    let isReady = state.withLock { state in
+                        if !state.isReady { state.reader = reader }
+                        return state.isReady
+                    }
+                    if isReady { reader.resume() }
+                }
+            } onCancel: {
+                close()
+            }
+        }
+    }
+
+    /// Stops the channel: a waiting or later `send` throws `CancellationError`.
+    private func close() {
+        let (sender, reader) = state.withLock { state in
+            state.isClosed = true
+            state.element = nil
+            return (state.sender.take(), state.reader.take())
+        }
+        sender?.resume(throwing: CancellationError())
+        reader?.resume()
     }
 }

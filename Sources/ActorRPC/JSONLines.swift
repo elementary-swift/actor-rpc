@@ -1,4 +1,5 @@
 import NewCodable
+import Synchronization
 
 /// How an ``RPCStream`` travels over HTTP, as [JSON Lines](https://jsonlines.org): one JSON value
 /// per line, each ended by `\n`.
@@ -12,76 +13,100 @@ import NewCodable
 /// connection broke. Any other line fails the stream: a later format would be asked for through
 /// `Accept`, so a reader never meets a line it doesn't know.
 ///
-/// The server writes each ``JSONLine``, and the client reads them with ``JSONLinesReader``.
+/// The server writes each ``JSONLine``, and the client reads them with ``JSONLinesValues``.
 enum JSONLines {
     /// The type JSON Lines suggests; not yet registered.
     static let contentType = "application/jsonl"
 }
 
-// MARK: - Writing
-
 /// A line of a stream's JSON Lines, as the server writes it.
-enum JSONLine: ~Copyable, Sendable {
-    /// The next value, as `[<value>]`: the way a stream hands its values to every transport.
-    case value(GrowableEncodingBytes)
+enum JSONLine<Element: JSONCodable> {
+    case value(Element)
     case heartbeat
     case end
     case failure(RPCError)
+}
 
-    /// Lends the line, `\n` included, to `chunk`.
-    consuming func write(to chunk: (Span<UInt8>) async throws -> Void) async throws {
-        switch consume self {
-        case .value(let json):
-            var line = json
-            line.append(.newline)
-            try await chunk(line.span)
-        case .heartbeat:
-            try await chunk("[]\n".utf8Span.span)
-        case .end:
-            try await chunk("null\n".utf8Span.span)
-        case .failure(let error):
-            var line = error.json
-            line.append(.newline)
-            try await chunk(line.span)
+/// A stream's values, read from its JSON Lines as the body arrives. Skips heartbeats, throws what a
+/// failure line says, and ``RPCError/interruptedStream`` for a body that stops before the stream
+/// ends. Can be iterated once.
+struct JSONLinesValues<Element: JSONCodable>: AsyncSequence, Sendable {
+    private let body: BodySlot
+
+    init(_ body: consuming sending any RPCBodyReader & ~Copyable) {
+        self.body = BodySlot(body)
+    }
+
+    func makeAsyncIterator() -> AsyncIterator {
+        guard let body = body.take() else {
+            preconditionFailure("A stream returned by a remote call can be iterated only once.")
+        }
+        return AsyncIterator(reader: JSONLinesReader(body))
+    }
+
+    struct AsyncIterator: AsyncIteratorProtocol {
+        fileprivate let reader: JSONLinesReader
+
+        mutating func next(isolation actor: isolated (any Actor)?) async throws -> Element? {
+            try await reader.next(Element.self)
         }
     }
 }
 
-// MARK: - Reading
+/// Holds the body of a stream a call returned, which the stream's copies share, until the stream
+/// is iterated.
+private final class BodySlot: Sendable {
+    private let body: Mutex<(any RPCBodyReader & ~Copyable)?>
 
-/// Reads a stream's values from its JSON Lines as the body arrives, and lends each value's line,
-/// `[<value>]`, in place. Skips heartbeats, throws what a failure line says, and throws
-/// ``RPCError/interruptedStream`` for a body that stops before the stream ends.
-struct JSONLinesReader<Body: RPCBodyReader & ~Copyable>: RPCReplyReader, ~Copyable {
-    private var body: Body
-    private var lines = LineSplitter()
-    private var bodyEnded = false
-    private var streamEnded = false
-
-    init(_ body: consuming Body) {
-        self.body = body
+    init(_ body: consuming sending any RPCBodyReader & ~Copyable) {
+        self.body = Mutex(body)
     }
 
-    mutating func next(_ value: (Span<UInt8>) throws -> Void) async throws -> Bool {
-        guard !streamEnded else { return false }
+    func take() -> sending (any RPCBodyReader & ~Copyable)? {
+        // `withLock` has to leave the slot in a region of its own. Region checking sees that
+        // when the body is moved out whole, but not through `Optional.take()`.
+        body.withLock { body -> sending (any RPCBodyReader & ~Copyable)? in
+            let taken = consume body
+            body = nil
+            return taken
+        }
+    }
+}
+
+/// Holds the body, which can't be copied, for the iterator, which has to be. Only the iterating
+/// task uses it.
+private final class JSONLinesReader {
+    /// Dropped once the stream ends or fails, which ends the request.
+    private var body: (any RPCBodyReader & ~Copyable)?
+    private var lines = LineSplitter()
+    private var bodyEnded = false
+
+    init(_ body: consuming any RPCBodyReader & ~Copyable) {
+        self.body = consume body
+    }
+
+    func next<Element: JSONCodable>(_: Element.Type) async throws -> Element? {
+        guard var body = body.take() else { return nil }
+        var element: Element?
         while true {
-            var frame = try lines.next { try Frame($0, lending: value) }
+            var frame = try lines.next { try Frame($0) { element = try Self.decode(Element.self, from: $0) } }
             if case nil = frame {
                 guard !bodyEnded else { throw RPCError.interruptedStream }
                 bodyEnded = try await !body.next { chunk in
-                    frame = try lines.next(in: chunk) { try Frame($0, lending: value) }
+                    frame = try lines.next(in: chunk) { try Frame($0) { element = try Self.decode(Element.self, from: $0) } }
                 }
             }
             switch frame {
             case .value?:
-                return true
+                self.body = consume body
+                return element
             case .heartbeat?, nil:
                 continue
             case .end?:
-                try? await endStream()
-                return false
+                try? await readToEnd(&body)
+                return nil
             case .failure(let error)?:
-                try? await endStream()
+                try? await readToEnd(&body)
                 throw error
             }
         }
@@ -89,10 +114,18 @@ struct JSONLinesReader<Body: RPCBodyReader & ~Copyable>: RPCReplyReader, ~Copyab
 
     /// Reads what follows the last line, so the request completes rather than being aborted. A
     /// connection that breaks meanwhile changes nothing: the stream is complete.
-    private mutating func endStream() async throws {
-        streamEnded = true
+    private func readToEnd(_ body: inout any RPCBodyReader & ~Copyable) async throws {
         while !bodyEnded {
             bodyEnded = try await !body.next { _ in }
+        }
+    }
+
+    /// Decodes a value, which comes as `[<value>]`.
+    private static func decode<Element: JSONCodable>(_: Element.Type, from json: Span<UInt8>) throws(RPCError) -> Element {
+        do {
+            return try NewJSONDecoder().decode(InlineArray<1, Element>.self, from: json.bytes)[0]
+        } catch {
+            throw .malformedResponse
         }
     }
 }

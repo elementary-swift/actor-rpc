@@ -185,6 +185,40 @@ func collect<Element>(_ stream: RPCStream<Element>) async throws(RPCError) -> [E
     await iterator.next()
 }
 
+@Test func writeWaitsUntilTheValueIsRead() async throws {
+    let written = Mutex(0)
+    let stream = RPCStream<Int> { write in
+        for value in 0..<100 {
+            try await write(value)
+            written.withLock { $0 += 1 }
+        }
+    }
+    var values = stream.makeAsyncIterator()
+    #expect(try await values.next() == 0)
+    try await Task.sleep(for: .milliseconds(20))
+    // The first write returned once its value was taken; the second waits for the next read.
+    #expect(written.withLock { $0 } == 1)
+    #expect(try await values.next() == 1)
+}
+
+@Test func droppingTheIteratorStopsTheProducer() async throws {
+    let (stopped, continuation) = AsyncStream<Void>.makeStream()
+    let stream = RPCStream<Int> { write in
+        defer { continuation.yield() }
+        var value = 0
+        while true {
+            try await write(value)
+            value += 1
+        }
+    }
+    do {
+        var values = stream.makeAsyncIterator()
+        #expect(try await values.next() == 0)
+    }
+    var iterator = stopped.makeAsyncIterator()
+    await iterator.next()
+}
+
 @Test func sharedActorFansOutToSubscribers() async throws {
     var server = RPCServer()
     server.serve(shared: { StreamActor(actorSystem: $0) })

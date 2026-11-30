@@ -6,7 +6,7 @@ enum RPCReply: ~Copyable, Sendable {
     // TODO: GrowableEncodingBytes is likely to leave NewCodable; switch to whatever owns the bytes then.
     case value(GrowableEncodingBytes)
     case void
-    /// Runs once the reply is sent, through ``RPCServer/forEachValue(of:_:)``.
+    /// Runs once the reply is sent, as its body is written or read.
     case stream(any RPCEncodedStream)
     case failure(RPCError)
 }
