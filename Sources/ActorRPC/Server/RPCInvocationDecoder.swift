@@ -4,18 +4,21 @@ public import NewCodable
 public struct RPCInvocationDecoder: DistributedTargetInvocationDecoder {
     public typealias SerializationRequirement = JSONCodable
 
+    /// A copy, as the runtime requires a decoder that is copyable and escapable, so it can't
+    /// borrow the arguments.
     private let body: [UInt8]
-    private let elements: [Range<Int>]
-    private var next = 0
+    /// Where to look for the next argument: past the last one's `,`, or before the array's `]`.
+    private var position: Int
+    private var decoded = 0
     private let actorType: any DistributedActor.Type
 
     #if !hasFeature(Embedded)
     init(_ call: RPCCall, actorType: any DistributedActor.Type) throws(RPCError) {
         guard isStubMethod(call.target.span) else { throw .unsupportedTarget }
-        guard let elements = JSONArray.elements(of: call.body) else { throw .malformedBody }
-        // The runtime requires an escapable decoder, so it can't borrow the arguments.
+        var json = JSONScanner(call.body)
+        guard json.skip(.openBracket) else { throw .malformedBody }
         self.body = Array(copying: call.body)
-        self.elements = elements
+        self.position = json.position
         self.actorType = actorType
     }
     #endif
@@ -27,15 +30,31 @@ public struct RPCInvocationDecoder: DistributedTargetInvocationDecoder {
     /// other actor type on the served actor. So `init` only lets a protocol's methods through.
     public mutating func decodeGenericSubstitutions() throws -> [Any.Type] { [actorType] }
 
-    /// Arguments past the method's last are ignored: the runtime doesn't say which one is the last.
+    /// Takes each argument from where the last one ended, and checks what follows it, so a broken
+    /// body fails at the argument before the fault. Arguments past the method's last are ignored:
+    /// the runtime doesn't say which one is the last.
     public mutating func decodeNextArgument<Argument: JSONCodable>() throws -> Argument {
-        guard next < elements.count else { throw RPCError.missingArgument }
-        let range = elements[next]
-        next += 1
+        let bytes = body.span
+        var json = JSONScanner(bytes, from: position)
+        if json.skip(.closeBracket) {
+            guard json.isAtEnd() else { throw RPCError.malformedBody }
+            throw RPCError.missingArgument
+        }
+        guard let argument = json.skipValue() else { throw RPCError.malformedBody }
+        let end = json.position
+        if json.skip(.comma) {
+            guard let next = json.peek(), next != .closeBracket else { throw RPCError.malformedBody }
+            position = json.position
+        } else {
+            guard json.skip(.closeBracket), json.isAtEnd() else { throw RPCError.malformedBody }
+            // The next call finds the `]`, and that the method asks for one argument too many.
+            position = end
+        }
+        decoded += 1
         do {
-            return try NewJSONDecoder().decode(Argument.self, from: body.span.bytes.extracting(range))
+            return try NewJSONDecoder().decode(Argument.self, from: bytes.bytes.extracting(argument))
         } catch {
-            throw RPCError(.invalidArgument, "Argument \(next) does not decode: \(error)")
+            throw RPCError(.invalidArgument, "Argument \(decoded) does not decode: \(error)")
         }
     }
 
@@ -44,54 +63,47 @@ public struct RPCInvocationDecoder: DistributedTargetInvocationDecoder {
     public mutating func decodeReturnType() throws -> Any.Type? { nil }
 }
 
+/// Records how a call ended, for the server to answer with.
 public final class RPCResultHandler: DistributedTargetInvocationResultHandler {
     public typealias SerializationRequirement = JSONCodable
 
-    /// How a call ended. A result stays in the encoder's buffer until the server hands it out.
-    enum Outcome: ~Copyable {
-        // TODO: GrowableEncodingBytes is likely to leave NewCodable; switch to whatever owns the bytes then.
-        case value(GrowableEncodingBytes)
-        case void
-        case failure(RPCError)
-    }
+    private var reply: RPCReply?
+    private var thrown: (any Error)?
 
-    private(set) var outcome: Outcome = .failure(.opaque)
-    private let onError: (any Error) -> Void
-
-    init(onError: @escaping (any Error) -> Void) {
-        self.onError = onError
-    }
+    init() {}
 
     public func onReturn<Success: JSONCodable>(value: Success) async throws {
-        outcome = .value(try NewJSONEncoder().encode(value))
+        #if !hasFeature(Embedded)
+        // The runtime calls this generically, with the method's return type, so only a cast can
+        // tell a stream apart. The type is checked first: a cast of the value alone would also
+        // find a stream inside an `Optional`, which the client reads as a value.
+        if Success.self is any RPCEncodedStream.Type, let stream = value as? any RPCEncodedStream {
+            reply = .stream(stream)
+            return
+        }
+        #endif
+        reply = .value(try NewJSONEncoder().encode(value))
     }
 
     public func onReturnVoid() async throws {
-        outcome = .void
+        reply = .void
     }
 
     #if hasFeature(Embedded)
     // Embedded Swift only calls remote actors, so it never runs a call to report on.
     public func onThrow(error: any Error) async throws {
-        outcome = .failure(.opaque)
+        thrown = error
     }
     #else
     public func onThrow<Err: Error>(error: Err) async throws {
-        fail(with: error)
+        thrown = error
     }
 
-    func fail(with error: any Error) {
-        switch error {
-        case let error as any RPCErrorConvertible:
-            outcome = .failure(error.rpcError)
-        case let error as ExecuteDistributedTargetError:
-            // The runtime's message names its internals, so only `onError` sees it.
-            onError(error)
-            outcome = .failure(error.errorCode == .targetAccessorNotFound ? .unknownMethod : .mismatchedCall)
-        default:
-            onError(error)
-            outcome = .failure(.opaque)
-        }
+    /// Hands out the reply, once. Throws what the method threw.
+    func takeReply() throws -> RPCReply {
+        if let thrown { throw thrown }
+        guard let reply = reply.take() else { throw RPCError.opaque }
+        return reply
     }
     #endif
 }
@@ -113,14 +125,6 @@ private func isStubMethod(_ target: Span<UInt8>) -> Bool {
     if position < target.count, target[position] == UInt8(ascii: "0") { position += 1 }
     while position < target.count, target[position].digit != nil { position += 1 }
     return position < target.count && target[position] == UInt8(ascii: "$")
-}
-
-extension [UInt8] {
-    fileprivate init(copying bytes: Span<UInt8>) {
-        self.init(capacity: bytes.count) { output in
-            for index in bytes.indices { output.append(bytes[index]) }
-        }
-    }
 }
 
 extension UInt8 {

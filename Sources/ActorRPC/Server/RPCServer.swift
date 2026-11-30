@@ -3,20 +3,21 @@
 public import Distributed
 import NewCodable
 
-/// Hosts services and answers calls to them. Plug ``respond(to:body:_:)`` into any HTTP server.
+/// Hosts services and answers calls to them. Plug ``respond(to:body:)`` into any HTTP server.
 ///
 /// ```swift
 /// var server = RPCServer(basePath: "/rpc")
 /// server.serve(perCall: GreeterActor.init)
 ///
 /// // In the HTTP handler for POST /rpc/*:
-/// let response = await server.respond(to: request, body: body) { response, body in
-///     // Build the host's response type from `response` and `body`.
-/// }
+/// let response = await server.respond(to: request, body: body)
+/// // Answer with `response.head`, then stream the body into the host's writer:
+/// try await response.streamBody { bytes in try await writer.write(bytes) }
 /// ```
 ///
-/// A call runs in the task that called `respond`, so task-locals the host binds (e.g. the
-/// signed-in user from its auth middleware) are visible inside the distributed method.
+/// A call runs in the task that asks for the response, and a stream in the one that sends its
+/// body, so task-locals the host binds (e.g. the signed-in user from its auth middleware) are
+/// visible inside the distributed method.
 public struct RPCServer: Sendable {
     private enum Service {
         case perCall(@Sendable (RPCActorSystem) -> any DistributedActor)
@@ -26,13 +27,20 @@ public struct RPCServer: Sendable {
     private let system = RPCActorSystem(transport: nil)
     private var services: [RPCActorID: Service] = [:]
     let basePath: String
+    let heartbeat: Duration?
     private let onError: @Sendable (any Error) -> Void
 
     /// - Parameters:
     ///   - basePath: Where the host mounts ActorRPC, e.g. `/rpc`. No trailing slash.
+    ///   - heartbeat: How often an idle stream sends a `[]` line, so proxies keep it open. `nil` sends none.
     ///   - onError: Sees every error whose details a call hides from its caller.
-    public init(basePath: String = "", onError: @escaping @Sendable (any Error) -> Void = { _ in }) {
+    public init(
+        basePath: String = "",
+        heartbeat: Duration? = .seconds(15),
+        onError: @escaping @Sendable (any Error) -> Void = { _ in }
+    ) {
         self.basePath = basePath
+        self.heartbeat = heartbeat
         self.onError = onError
     }
 
@@ -56,24 +64,17 @@ public struct RPCServer: Sendable {
         services[id] = service
     }
 
-    /// Runs a call and lends its result to `reply` as JSON, or as no bytes for `Void`.
-    public func handle<Reply>(
-        _ call: RPCCall,
-        reply: (Span<UInt8>) -> Reply
-    ) async throws(RPCError) -> Reply {
+    /// Runs a call up to its reply. A stream runs once its reply is sent.
+    func reply(to call: RPCCall) async -> RPCReply {
         switch services[call.actorID] {
-        case .perCall(let make): try await run(call, on: make(system), reply: reply)
-        case .shared(let actor): try await run(call, on: actor, reply: reply)
-        case nil: throw .unknownActor(call.actorID)
+        case .perCall(let make): return await reply(to: call, on: make(system))
+        case .shared(let actor): return await reply(to: call, on: actor)
+        case nil: return .failure(.unknownActor(call.actorID))
         }
     }
 
-    private func run<Act: DistributedActor, Reply>(
-        _ call: RPCCall,
-        on actor: Act,
-        reply: (Span<UInt8>) -> Reply
-    ) async throws(RPCError) -> Reply {
-        let handler = RPCResultHandler(onError: onError)
+    private func reply<Act: DistributedActor>(to call: RPCCall, on actor: Act) async -> RPCReply {
+        let handler = RPCResultHandler()
         do {
             var decoder = try RPCInvocationDecoder(call, actorType: Act.self)
             try await system.executeDistributedTarget(
@@ -82,13 +83,27 @@ public struct RPCServer: Sendable {
                 invocationDecoder: &decoder,
                 handler: handler
             )
+            return try handler.takeReply()
         } catch {
-            handler.fail(with: error)
+            return .failure(callerError(for: error))
         }
-        switch handler.outcome {
-        case .value(let result): return reply(result.span)
-        case .void: return reply(Span())
-        case .failure(let error): throw error
+    }
+
+    /// What the caller sees of an error a call or its stream failed with. The details of an error
+    /// that isn't meant for the caller go to `onError` only.
+    func callerError(for error: any Error) -> RPCError {
+        switch error {
+        case let error as any RPCErrorConvertible:
+            return error.rpcError
+        case is CancellationError:
+            return .cancelled
+        case let error as ExecuteDistributedTargetError:
+            // The runtime's message names its internals.
+            onError(error)
+            return error.errorCode == .targetAccessorNotFound ? .unknownMethod : .mismatchedCall
+        default:
+            onError(error)
+            return .opaque
         }
     }
 }
@@ -108,11 +123,66 @@ private func runtimeName(_ target: UTF8Span) -> String {
     return name
 }
 
-private struct InProcessTransport: RPCTransport {
+/// Calls a server in the same process, and reads its reply as it would come over HTTP: a value
+/// straight from the encoder's buffer, a stream as the server writes it, heartbeats included.
+struct InProcessTransport: RPCTransport {
     let server: RPCServer
 
-    func send(_ call: sending RPCCall, reply: (Span<UInt8>) -> Void) async throws {
-        try await server.handle(call, reply: reply)
+    func call(_ call: sending RPCCall, expecting reply: RPCReplyKind) async throws -> sending any RPCBodyReader & ~Copyable {
+        switch await server.reply(to: call) {
+        case .value(let json):
+            guard reply == .value else { throw RPCError.mismatchedCall }
+            return ValueBody(json: json)
+        case .void:
+            guard reply == .value else { throw RPCError.mismatchedCall }
+            return ValueBody(json: nil)
+        case .stream(let stream):
+            guard reply == .stream else { throw RPCError.mismatchedCall }
+            return StreamBody(stream, server: server)
+        case .failure(let error):
+            throw error
+        }
+    }
+
+    /// Reads a stream's body as the server writes it for HTTP, in a task of its own: each chunk
+    /// waits until it is read. Dropping it stops the stream.
+    struct StreamBody: RPCBodyReader {
+        private let chunks: Channel<[UInt8]>
+        private let writer: ScopedTask
+
+        init(_ stream: any RPCEncodedStream, server: RPCServer) {
+            let chunks = Channel<[UInt8]>()
+            self.chunks = chunks
+            writer = ScopedTask {
+                do {
+                    try await stream.write(
+                        waitForHeartbeat: server.waitForHeartbeat,
+                        callerError: server.callerError(for:),
+                        to: { try await chunks.send([UInt8](copying: $0)) }
+                    )
+                    chunks.finish()
+                } catch {
+                    chunks.finish(throwing: error)
+                }
+            }
+        }
+
+        mutating func next(_ chunk: (Span<UInt8>) throws -> Void) async throws -> Bool {
+            guard let bytes = try await chunks.next() else { return false }
+            try chunk(bytes.span)
+            return true
+        }
+    }
+
+    /// Lends a value's JSON once, or nothing for `Void`.
+    struct ValueBody: RPCBodyReader, ~Copyable {
+        var json: GrowableEncodingBytes?
+
+        mutating func next(_ chunk: (Span<UInt8>) throws -> Void) async throws -> Bool {
+            guard let json = json.take() else { return false }
+            try chunk(json.span)
+            return true
+        }
     }
 }
 

@@ -1,21 +1,32 @@
 public import HTTPTypes
-import NewCodable
 
-/// Executes one HTTP request, e.g. with `fetch`, `URLSession`, or AsyncHTTPClient.
+/// Executes HTTP requests, e.g. with `fetch`, `URLSession`, or AsyncHTTPClient.
 public protocol RPCHTTPExecutor: Sendable {
-    /// `request` has no scheme or authority; the executor sends it to its server.
+    associatedtype Reader: RPCBodyReader, ~Copyable
+
+    /// Sends `request` with `body`, and returns once the response head arrives.
     ///
-    /// `body` and the body lent to `response` are borrowed; copy them to keep them. Returns what
-    /// `response` makes of the response once it arrives.
-    func execute<Response>(
-        _ request: HTTPRequest,
-        body: Span<UInt8>,
-        response: (HTTPResponse, Span<UInt8>) -> Response
-    ) async throws -> Response
+    /// `request` has no scheme or authority; the executor sends it to its server. `body` is
+    /// borrowed. Cancelling the task that waits for the head or reads the body aborts the request,
+    /// as does releasing the reader before the body ends.
+    func perform(_ request: HTTPRequest, body: Span<UInt8>) async throws -> sending RPCHTTPResponse<Reader>
+}
+
+/// A response head and the reader for its body.
+public struct RPCHTTPResponse<Reader: RPCBodyReader & ~Copyable>: ~Copyable {
+    public var head: HTTPResponse
+    public var body: Reader
+
+    public init(head: HTTPResponse, body: consuming Reader) {
+        self.head = head
+        self.body = body
+    }
 }
 
 /// Delivers calls over HTTP: `POST <basePath>/<serviceName>/<target>`, with the JSON array of the
 /// arguments as the body.
+///
+/// A call that returns an ``RPCStream`` gets its values as JSON Lines.
 ///
 /// A failed response throws ``RPCError``; whatever the executor throws, e.g. when the server is
 /// unreachable, is rethrown as is.
@@ -43,34 +54,44 @@ public struct RPCHTTPTransport<Executor: RPCHTTPExecutor>: RPCTransport {
         self.options = options
     }
 
-    public func send(_ call: sending RPCCall, reply: (Span<UInt8>) -> Void) async throws {
+    public func call(
+        _ call: sending RPCCall,
+        expecting reply: RPCReplyKind
+    ) async throws -> sending any RPCBodyReader & ~Copyable {
+        let request = try await request(for: call, expecting: reply)
+        let response = try await executor.perform(request, body: call.body)
+        let status = response.head.status
+        var body = response.body
+        guard status.kind == .successful else {
+            let bytes = try await body.collect()
+            throw RPCError(status, body: bytes.span)
+        }
+        return body
+    }
+
+    private func request(for call: borrowing RPCCall, expecting reply: RPCReplyKind) async throws -> HTTPRequest {
         var headerFields = HTTPFields([
-            HTTPField(name: .contentType, value: "application/json")
+            HTTPField(name: .contentType, value: "application/json"),
+            HTTPField(name: .accept, value: reply == .stream ? JSONLines.contentType : "application/json"),
         ])
 
         try await options.headerFields(&headerFields)
 
-        let request = HTTPRequest(
+        return HTTPRequest(
             method: .post,
             scheme: nil,
             authority: nil,
             path: options.basePath + call.path,
             headerFields: headerFields
         )
-        let failure = try await executor.execute(request, body: call.body) { response, body -> RPCError? in
-            guard response.status.kind == .successful else { return RPCError(response.status, body: body) }
-            reply(body)
-            return nil
-        }
-        if let failure { throw failure }
     }
 }
 
 extension RPCError {
     /// The error a failed response carries.
     fileprivate init(_ status: HTTPResponse.Status, body: Span<UInt8>) {
-        if let failure = try? NewJSONDecoder().decode(RPCErrorBody.self, from: body.bytes) {
-            self.init(Code(rawValue: failure.code), failure.message)
+        if let error = RPCError(json: body) {
+            self = error
         } else {
             // Not from an RPCServer, e.g. a proxy's error page.
             let page = try? String(copying: UTF8Span(validating: body))

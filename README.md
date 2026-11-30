@@ -46,6 +46,32 @@ let deepThought = RPCClient(transport: transport).resolve($DeepThought.self)
 let answer = try await deepThought.answer(to: "Life, the Universe and Everything") // 42
 ```
 
+## Streams
+
+A method that returns an `RPCStream` sends its values one by one, as they come:
+
+```swift
+@Resolvable
+public protocol Ticker: RPCService {
+    distributed func ticks() async throws -> RPCStream<Int>
+}
+
+distributed actor TickerActor: Ticker {
+    distributed func ticks() -> RPCStream<Int> {
+        RPCStream { write in
+            for tick in 1... {
+                try await write(tick)
+                try await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+}
+
+for try await tick in try await ticker.ticks() { print(tick) }
+```
+
+Over HTTP the values arrive as [JSON Lines](https://jsonlines.org), with a heartbeat line while the stream is idle. Cancelling the iterating task cancels the call on the server; a client that disappears is noticed within a heartbeat or two. A dropped connection fails the stream with `RPCError.Code.unavailable`. See [Examples/LiveStreams](Examples/LiveStreams).
+
 ## Setup
 
 The browser sends calls with `fetch`, from `ActorRPCFetch`:
@@ -61,7 +87,13 @@ var server = RPCServer(basePath: "/rpc")
 server.serve(perCall: DeepThoughtActor.init)
 
 // In your handler for POST /rpc/*:
-let response = await server.respond(to: request, body: body) { response, body in
-    // Build your framework's response from `response` and `body`.
-}
+let response = await server.respond(to: request, body: body)
+// Answer with `response.head`, then stream the body into your framework's writer:
+try await response.streamBody { bytes in try await writer.write(bytes) }
+```
+
+A host that sends a response in one piece, e.g. a Lambda function behind an API Gateway HTTP API, takes the whole body at once instead. That throws for a method that returns an `RPCStream`, which such a host can't serve:
+
+```swift
+let json = String(copying: try UTF8Span(validating: response.collectedBody))
 ```

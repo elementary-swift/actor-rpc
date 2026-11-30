@@ -23,9 +23,9 @@ defaults:
 
 env:
   # Bump together with .swift-version.
-  SWIFT_TOOLCHAIN: main-snapshot-2026-11-01
-  WASM_SDK_URL: https://download.swift.org/development/wasm-sdk/swift-DEVELOPMENT-SNAPSHOT-2026-11-01-a/swift-DEVELOPMENT-SNAPSHOT-2026-11-01-a_wasm.artifactbundle.tar.gz
-  WASM_SDK_CHECKSUM: 66293bcf3599e2525376c6be195dbacfb4729df9ef5ab3cd6fd260d787a184e4
+  SWIFT_TOOLCHAIN: main-snapshot-2026-11-26
+  WASM_SDK_URL: https://download.swift.org/development/wasm-sdk/swift-DEVELOPMENT-SNAPSHOT-2026-11-26-a/swift-DEVELOPMENT-SNAPSHOT-2026-11-26-a_wasm.artifactbundle.tar.gz
+  WASM_SDK_CHECKSUM: 3944d8ba2e16f9219aa04c8cc4d6080c4cc6efc0366a2465f0aa1635e8b2d852
   DOMAIN_NAME: treasure-hunt.examples.elementary.codes
 
 jobs:

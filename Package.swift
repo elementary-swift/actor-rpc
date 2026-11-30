@@ -28,6 +28,7 @@ let package = Package(
                 .enableUpcomingFeature("ExistentialAny"),
                 .enableUpcomingFeature("InternalImportsByDefault"),
                 .enableUpcomingFeature("MemberImportVisibility"),
+                .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
             ]
         ),
         .target(
@@ -50,7 +51,8 @@ let package = Package(
         ),
         .testTarget(
             name: "ActorRPCTests",
-            dependencies: ["ActorRPC"]
+            dependencies: ["ActorRPC"],
+            swiftSettings: [.enableUpcomingFeature("NonisolatedNonsendingByDefault")]
         ),
     ]
 )
