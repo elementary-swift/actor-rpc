@@ -1,4 +1,5 @@
 # CovalentRPC - Distributed actors over HTTP
+> 🏷️ Formerly **ActorRPC** (and before that **SwiftRPC**, naming things is hard...)
 
 Define your API as a Swift protocol, implement it as a [distributed actor](https://developer.apple.com/documentation/distributed) on the server, and call it from any client. No schema, no codegen.
 
