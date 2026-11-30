@@ -14,7 +14,7 @@ extension RPCServer {
     ///
     /// The request must be `application/json`, which a page on another origin can only send if the
     /// host's CORS policy allows it.
-    public func response(to request: HTTPRequest, body: Span<UInt8>) async -> Response {
+    public func respond(to request: HTTPRequest, body: Span<UInt8>) async -> Response {
         guard request.method == .post else {
             return Response(RPCError(.invalidArgument, "Calls are POST requests."), status: .methodNotAllowed)
         }
@@ -48,6 +48,24 @@ extension RPCServer {
         fileprivate init(_ error: RPCError, status: HTTPResponse.Status? = nil) {
             self.init(head: .failure(status ?? error.code.status), body: Body(.bytes(error.json)))
         }
+
+        /// The whole body at once, for a host that sends a response in one piece, e.g. a Lambda
+        /// function behind an API Gateway HTTP API.
+        ///
+        /// A stream can't be collected: for one this throws, and stops a debug build. Write its
+        /// body with ``Body/write(_:)`` instead.
+        public var collectedBody: Span<UInt8> {
+            @_lifetime(borrow self)
+            get throws(RPCError) {
+                switch body.source {
+                case .bytes(let bytes):
+                    return bytes.span
+                case .stream:
+                    assertionFailure(RPCError.uncollectableStream.message)
+                    throw .uncollectableStream
+                }
+            }
+        }
     }
 
     /// A response's body, which the host writes into its own.
@@ -57,7 +75,7 @@ extension RPCServer {
             case stream(any RPCEncodedStream, RPCServer)
         }
 
-        private let source: Source
+        fileprivate let source: Source
 
         fileprivate init(_ source: consuming Source) {
             self.source = source
@@ -99,6 +117,10 @@ extension HTTPResponse {
 
 extension RPCError {
     static let malformedPath = Self(.notFound, "The path is not /<serviceName>/<target>.")
+    static let uncollectableStream = Self(
+        .unimplemented,
+        "The method returns an RPCStream, which can't be collected. Write the body with body.write(_:) instead."
+    )
 }
 
 #endif

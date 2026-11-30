@@ -13,7 +13,7 @@ struct LiveServer {
         let router = Router()
         router.post("rpc/**") { request, _ -> Response in
             let body = try await request.body.collect(upTo: 1 << 20)
-            let response = await server.response(to: request.head, body: body.readableBytesUInt8Span)
+            let response = await server.respond(to: request.head, body: body.readableBytesUInt8Span)
             return Response(
                 status: response.head.status,
                 headers: response.head.headerFields,

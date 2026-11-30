@@ -57,7 +57,7 @@ public final class RPCActorSystem: DistributedActorSystem, Sendable {
         returning: Res.Type
     ) async throws -> Res where Act.ID == ActorID {
         var body = try await call(invocation, on: actor.id, target: target, expecting: .value)
-        let json = try await body.readToEnd()
+        let json = try await body.collect()
         guard !json.isEmpty else { throw RPCError.missingReply }
         guard let result = try? NewJSONDecoder().decode(Res.self, from: json.span.bytes) else {
             throw RPCError.malformedResponse

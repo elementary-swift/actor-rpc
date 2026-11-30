@@ -45,7 +45,7 @@ final class StreamingLoopback: RPCHTTPExecutor {
 
     func perform(_ request: HTTPRequest, body: Span<UInt8>) async throws -> sending RPCHTTPResponse<PipeReader> {
         requests.withLock { $0.append(request) }
-        let response = await server.response(to: request, body: body)
+        let response = await server.respond(to: request, body: body)
         let head = response.head
         let (chunks, pipe) = AsyncThrowingStream<[UInt8], any Error>.makeStream()
         let task = Task { [chunkSize] in
@@ -93,7 +93,7 @@ struct Recorded {
     var text: String { String(decoding: body, as: UTF8.self) }
 
     init(_ server: RPCServer, answering request: HTTPRequest, body: Span<UInt8>) async throws {
-        let response = await server.response(to: request, body: body)
+        let response = await server.respond(to: request, body: body)
         head = response.head
         var written: [UInt8] = []
         try await response.body.write { written += Array(copying: $0) }
@@ -259,4 +259,38 @@ func lineThatIsNoFrameFailsTheStream(line: String) async throws {
     }
     var iterator = stopped.makeAsyncIterator()
     await iterator.next()
+}
+
+/// Answers as a host that sends a response in one piece.
+private func collected(_ sent: Sent) async throws -> (HTTPResponse, String) {
+    let response = await streamServer().respond(to: sent.request, body: sent.body.span)
+    return (response.head, String(decoding: Array(copying: try response.collectedBody), as: UTF8.self))
+}
+
+@Test func collectedBodyIsTheWholeBody() async throws {
+    let value = try await collected(sent { _ = try await $0.maybe(false) })
+    #expect(value.0.status == .ok)
+    #expect(value.1 == "null")
+
+    let void = try await collected(sent { try await $0.click() })
+    #expect(void.0.status == .noContent)
+    #expect(void.1.isEmpty)
+
+    let failure = try await collected(sent { _ = try await $0.refuse() })
+    #expect(failure.0.status == .forbidden)
+    #expect(RPCError(json: Array(failure.1.utf8).span) == RPCError(.permissionDenied, "Not yours."))
+}
+
+@Test func collectingAStreamStopsADebugBuild() async throws {
+    let exit = try await #require(processExitsWith: .failure, observing: [\.standardErrorContent]) {
+        _ = try? await collected(sent { _ = try await $0.count(to: 1) })
+    }
+    #expect(String(decoding: exit.standardErrorContent, as: UTF8.self).contains(RPCError.uncollectableStream.message))
+}
+
+@Test func collectingStopsPastItsLimit() async throws {
+    var body = ChunkReader([Array(repeating: 1, count: 3), Array(repeating: 2, count: 3)])
+    await #expect(throws: RPCError.bodyTooLarge(maxBytes: 5)) { _ = try await body.collect(maxBytes: 5) }
+    var exact = ChunkReader([Array(repeating: 1, count: 3), Array(repeating: 2, count: 2)])
+    #expect(try await exact.collect(maxBytes: 5).count == 5)
 }

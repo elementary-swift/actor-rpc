@@ -63,7 +63,7 @@ public struct RPCHTTPTransport<Executor: RPCHTTPExecutor>: RPCTransport {
         let status = response.head.status
         var body = response.body
         guard status.kind == .successful else {
-            let bytes = try await body.readToEnd()
+            let bytes = try await body.collect()
             throw RPCError(status, body: bytes.span)
         }
         return body

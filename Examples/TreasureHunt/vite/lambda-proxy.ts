@@ -19,8 +19,8 @@ export function samProxy(target: LambdaProxyTarget = {}): Plugin {
 }
 
 /**
- * Wrap `/rpc` as an API Gateway REST API event, POST it to the runtime's `/invoke`
- * endpoint (`swift run Lambda`), and relay the response stream.
+ * Wrap `/rpc` as an API Gateway HTTP API v2 event and POST it to the runtime's
+ * `/invoke` endpoint (`swift run Lambda`).
  */
 export function directProxy(target: LambdaProxyTarget = {}): Plugin {
   const invoke = invocationURL(resolveURI(target, 7000));
@@ -98,21 +98,26 @@ async function forwardInvoke(
 ) {
   const body = await readBody(req);
   const event = gatewayEvent(req, path, body);
-  const aborted = new AbortController();
-  res.on("close", () => aborted.abort());
   try {
     const lambda = await fetch(invoke, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(event),
-      signal: aborted.signal,
     });
-    await relayStream(lambda, res);
-  } catch {
-    if (res.headersSent) {
-      res.destroy();
-      return;
+    const payload = (await lambda.json()) as {
+      statusCode?: number;
+      headers?: Record<string, string>;
+      body?: string;
+    };
+    res.statusCode = payload.statusCode ?? lambda.status;
+    for (const [name, value] of Object.entries(payload.headers ?? {})) {
+      res.setHeader(name, value);
     }
+    if (!res.hasHeader("content-type") && payload.body) {
+      res.setHeader("content-type", "application/json; charset=utf-8");
+    }
+    res.end(payload.body ?? "");
+  } catch {
     fail(
       res,
       "The local Lambda server is not running. Start it with: swift run Lambda",
@@ -120,68 +125,36 @@ async function forwardInvoke(
   }
 }
 
-/** A streamed response starts with its status and headers as JSON, then eight NUL bytes. */
-async function relayStream(lambda: Response, res: ServerResponse) {
-  if (!lambda.body) {
-    throw new Error("The Lambda answered without a body.");
-  }
-  const separator = Buffer.alloc(8);
-  let head = Buffer.alloc(0);
-  let started = false;
-  for await (const chunk of lambda.body) {
-    if (started) {
-      res.write(chunk);
-      continue;
-    }
-    head = Buffer.concat([head, chunk]);
-    const end = head.indexOf(separator);
-    if (end === -1) {
-      continue;
-    }
-    const prelude = JSON.parse(head.subarray(0, end).toString("utf8")) as {
-      statusCode: number;
-      headers?: Record<string, string>;
-    };
-    res.statusCode = prelude.statusCode;
-    for (const [name, value] of Object.entries(prelude.headers ?? {})) {
-      res.setHeader(name, value);
-    }
-    res.flushHeaders();
-    started = true;
-    const rest = head.subarray(end + separator.length);
-    if (rest.length > 0) {
-      res.write(rest);
-    }
-  }
-  if (!started) {
-    throw new Error("The response ended before its head.");
-  }
-  res.end();
-}
-
 function gatewayEvent(req: IncomingMessage, path: string, body: Buffer) {
+  const rawQueryString = (req.url ?? "").split("?")[1] ?? "";
   const method = req.method ?? "POST";
-  const resource = `${mount}/{proxy+}`;
+  const pathParameters = { proxy: path.slice(mount.length + 1) };
+  const routeKey = "POST /rpc/{proxy+}";
+  const now = Date.now();
   return {
-    resource,
-    path,
-    httpMethod: method,
+    version: "2.0",
+    routeKey,
+    rawPath: path,
+    rawQueryString,
     headers: incomingHeaders(req),
-    pathParameters: { proxy: path.slice(mount.length + 1) },
+    pathParameters,
     requestContext: {
-      resourceId: "local",
+      accountId: "local",
       apiId: "local",
       domainName: "localhost",
-      resourcePath: resource,
-      httpMethod: method,
-      requestId: "local",
-      accountId: "local",
-      stage: "local",
-      identity: {
+      domainPrefix: "localhost",
+      http: {
+        method,
+        path,
+        protocol: "HTTP/1.1",
         sourceIp: req.socket.remoteAddress ?? "127.0.0.1",
         userAgent: req.headers["user-agent"] ?? "vite",
       },
-      path,
+      requestId: "local",
+      routeKey,
+      stage: "$default",
+      time: new Date(now).toISOString(),
+      timeEpoch: now,
     },
     body: body.length === 0 ? undefined : body.toString("utf8"),
     isBase64Encoded: false,

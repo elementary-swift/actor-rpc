@@ -80,10 +80,10 @@ private final class JSONLinesReader {
             case .heartbeat?, nil:
                 continue
             case .end?:
-                try? await readToEnd(&body)
+                try? await drain(&body)
                 return nil
             case .failure(let error)?:
-                try? await readToEnd(&body)
+                try? await drain(&body)
                 throw error
             }
         }
@@ -91,7 +91,7 @@ private final class JSONLinesReader {
 
     /// Reads what follows the last line, so the request completes rather than being aborted. A
     /// connection that breaks meanwhile changes nothing: the stream is complete.
-    private func readToEnd(_ body: inout any RPCBodyReader & ~Copyable) async throws {
+    private func drain(_ body: inout any RPCBodyReader & ~Copyable) async throws {
         while !bodyEnded {
             bodyEnded = try await !body.next { _ in }
         }

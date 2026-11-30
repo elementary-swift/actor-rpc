@@ -89,7 +89,13 @@ var server = RPCServer(basePath: "/rpc")
 server.serve(perCall: DeepThoughtActor.init)
 
 // In your handler for POST /rpc/*:
-let response = await server.response(to: request, body: body)
+let response = await server.respond(to: request, body: body)
 // Answer with `response.head`, then write the body into your framework's:
 try await response.body.write { bytes in try await writer.write(bytes) }
+```
+
+A host that sends a response in one piece, e.g. a Lambda function behind an API Gateway HTTP API, takes the whole body at once instead. That throws for a method that returns an `RPCStream`, which such a host can't serve:
+
+```swift
+let json = String(copying: try UTF8Span(validating: response.collectedBody))
 ```

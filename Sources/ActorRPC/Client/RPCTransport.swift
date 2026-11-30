@@ -31,10 +31,21 @@ public protocol RPCBodyReader: ~Copyable {
 }
 
 extension RPCBodyReader where Self: ~Copyable {
-    /// Reads the rest of the body into one buffer.
-    mutating func readToEnd() async throws -> UniqueArray<UInt8> {
-        var bytes = UniqueArray<UInt8>()
-        while try await next({ bytes.append(copying: $0) }) {}
+    /// Reads the rest of the body into one buffer. Throws once it is longer than `maxBytes`.
+    mutating func collect(maxBytes: Int = 10 << 20) async throws -> [UInt8] {
+        // Not a `UniqueArray`: this is specialized in the caller's module, and Embedded Swift
+        // crashes inlining `UniqueArray`'s storage there (6.5-dev, 2026-11-26).
+        var bytes: [UInt8] = []
+        while try await next({ chunk throws(RPCError) in
+            guard bytes.count + chunk.count <= maxBytes else { throw .bodyTooLarge(maxBytes: maxBytes) }
+            bytes.append(copying: chunk)
+        }) {}
         return bytes
+    }
+}
+
+extension RPCError {
+    static func bodyTooLarge(maxBytes: Int) -> Self {
+        Self(.resourceExhausted, "The body is larger than \(maxBytes) bytes.")
     }
 }

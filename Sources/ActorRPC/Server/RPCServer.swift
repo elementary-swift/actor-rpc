@@ -3,14 +3,14 @@
 public import Distributed
 import NewCodable
 
-/// Hosts services and answers calls to them. Plug ``response(to:body:)`` into any HTTP server.
+/// Hosts services and answers calls to them. Plug ``respond(to:body:)`` into any HTTP server.
 ///
 /// ```swift
 /// var server = RPCServer(basePath: "/rpc")
 /// server.serve(perCall: GreeterActor.init)
 ///
 /// // In the HTTP handler for POST /rpc/*:
-/// let response = await server.response(to: request, body: body)
+/// let response = await server.respond(to: request, body: body)
 /// // Answer with `response.head`, then write the body into the host's:
 /// try await response.body.write { bytes in try await writer.write(bytes) }
 /// ```

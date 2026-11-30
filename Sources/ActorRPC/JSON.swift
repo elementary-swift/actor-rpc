@@ -111,6 +111,11 @@ extension [UInt8] {
             for index in bytes.indices { output.append(bytes[index]) }
         }
     }
+
+    mutating func append(copying bytes: Span<UInt8>) {
+        reserveCapacity(count + bytes.count)
+        for index in bytes.indices { append(bytes[index]) }
+    }
 }
 
 extension GrowableEncodingBytes {

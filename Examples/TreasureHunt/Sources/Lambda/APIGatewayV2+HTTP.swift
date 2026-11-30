@@ -1,9 +1,8 @@
 import AWSLambdaEvents
-import AWSLambdaRuntime
+import ActorRPC
 import HTTPTypes
-import NIOCore
 
-extension APIGatewayRequest {
+extension APIGatewayV2Request {
     /// The body, empty without one. A span can't borrow from the optional `body` itself.
     var bodyText: String {
         // API Gateway only base64-encodes binary bodies, and calls are JSON.
@@ -13,12 +12,12 @@ extension APIGatewayRequest {
 }
 
 extension HTTPRequest {
-    init(_ event: APIGatewayRequest) {
+    init(_ event: APIGatewayV2Request) {
         self.init(
-            method: event.httpMethod,
+            method: event.context.http.method,
             scheme: nil,
             authority: nil,
-            path: event.path,
+            path: event.rawPath,
             headerFields: HTTPFields(
                 event.headers.compactMap { name, value in
                     HTTPField.Name(name).map { HTTPField(name: $0, value: value) }
@@ -28,18 +27,14 @@ extension HTTPRequest {
     }
 }
 
-extension StreamingLambdaStatusAndHeadersResponse {
-    init(_ response: HTTPResponse) {
+extension APIGatewayV2Response {
+    /// Throws for a stream, which a Lambda function behind an HTTP API can't send.
+    init(_ response: borrowing RPCServer.Response) throws {
         self.init(
-            statusCode: response.status.code,
-            headers: Dictionary(response.headerFields.map { ($0.name.canonicalName, $0.value) }) { $1 }
+            statusCode: response.head.status,
+            headers: Dictionary(response.head.headerFields.map { ($0.name.canonicalName, $0.value) }) { $1 },
+            // ActorRPC answers with JSON, which is UTF-8.
+            body: String(copying: unsafe UTF8Span(unchecked: try response.collectedBody))
         )
-    }
-}
-
-extension ByteBuffer {
-    init(copying bytes: Span<UInt8>) {
-        self.init()
-        writeBytes(bytes.bytes)
     }
 }
