@@ -1,11 +1,11 @@
 public import Distributed
 public import NewCodable
 
-/// The distributed actor system behind ``RPCClient`` and ``RPCServer``.
+/// The distributed actor system behind ``CovalentClient`` and ``CovalentServer``.
 ///
 /// Name it in the `where ActorSystem ==` clause of a protocol, or adopt ``RPCService``, which
 /// does that for you. A client calls every actor remotely; a server only runs the actors it creates.
-public final class RPCActorSystem: DistributedActorSystem, Sendable {
+public final class CovalentActorSystem: DistributedActorSystem, Sendable {
     public typealias ActorID = RPCActorID
     public typealias InvocationEncoder = RPCInvocationEncoder
     public typealias InvocationDecoder = RPCInvocationDecoder

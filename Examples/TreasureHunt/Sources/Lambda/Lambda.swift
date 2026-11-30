@@ -1,12 +1,12 @@
 import AWSLambdaEvents
 import AWSLambdaRuntime
-import ActorRPC
+import CovalentRPC
 import HTTPTypes
 
 @main
 struct TreasureHuntLambda {
     static func main() async throws {
-        var server = RPCServer(basePath: "/rpc") { error in print("Call failed: \(error)") }
+        var server = CovalentServer(basePath: "/rpc") { error in print("Call failed: \(error)") }
         server.serve(perCall: TreasureHuntActor.init)
         let rpc = server
 

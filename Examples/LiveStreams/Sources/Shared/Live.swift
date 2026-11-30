@@ -1,4 +1,4 @@
-import ActorRPC
+import CovalentRPC
 import Distributed
 import NewCodable
 

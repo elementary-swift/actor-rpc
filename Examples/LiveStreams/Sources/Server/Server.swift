@@ -1,4 +1,4 @@
-import ActorRPC
+import CovalentRPC
 import Hummingbird
 import Logging
 
@@ -6,7 +6,7 @@ import Logging
 struct LiveServer {
     static func main() async throws {
         let logger = Logger(label: "rpc")
-        var rpc = RPCServer(basePath: "/rpc") { logger.error("Call failed: \($0)") }
+        var rpc = CovalentServer(basePath: "/rpc") { logger.error("Call failed: \($0)") }
         rpc.serve(shared: LiveActor.init)
         let server = rpc
 

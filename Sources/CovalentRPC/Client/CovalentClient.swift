@@ -3,15 +3,15 @@ import Distributed
 /// Calls services on a server through a transport.
 ///
 /// ```swift
-/// let client = RPCClient(transport: MyTransport())
+/// let client = CovalentClient(transport: MyTransport())
 /// let greeter = client.resolve($Greeter.self)
 /// let message = try await greeter.greet(name: "Ada")
 /// ```
-public struct RPCClient: Sendable {
-    let system: RPCActorSystem
+public struct CovalentClient: Sendable {
+    let system: CovalentActorSystem
 
     public init(transport: some RPCTransport) {
-        system = RPCActorSystem(transport: transport)
+        system = CovalentActorSystem(transport: transport)
     }
 
     /// The server's actor for `service`, the `$`-prefixed stub of a `@Resolvable` protocol.

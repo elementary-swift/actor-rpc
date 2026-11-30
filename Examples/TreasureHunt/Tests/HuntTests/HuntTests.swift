@@ -1,4 +1,4 @@
-import ActorRPC
+import CovalentRPC
 import Distributed
 import Shared
 import Testing
@@ -7,9 +7,9 @@ import Testing
 
 /// A client talking to a fresh server, as after a cold start.
 private func hunt() -> any TreasureHunt {
-    var server = RPCServer()
+    var server = CovalentServer()
     server.serve(perCall: TreasureHuntActor.init)
-    return RPCClient(server: server).resolve($TreasureHunt.self)
+    return CovalentClient(server: server).resolve($TreasureHunt.self)
 }
 
 /// Finds the treasure the way a player would, from the distances alone.

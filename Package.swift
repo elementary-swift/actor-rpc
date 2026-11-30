@@ -2,11 +2,11 @@
 import PackageDescription
 
 let package = Package(
-    name: "actor-rpc",
+    name: "covalent-rpc",
     platforms: [.macOS(.v26)],
     products: [
-        .library(name: "ActorRPC", targets: ["ActorRPC"]),
-        .library(name: "ActorRPCFetch", targets: ["ActorRPCFetch"]),
+        .library(name: "CovalentRPC", targets: ["CovalentRPC"]),
+        .library(name: "CovalentRPCFetch", targets: ["CovalentRPCFetch"]),
     ],
     dependencies: [
         .package(
@@ -18,7 +18,7 @@ let package = Package(
     ],
     targets: [
         .target(
-            name: "ActorRPC",
+            name: "CovalentRPC",
             dependencies: [
                 .product(name: "HTTPTypes", package: "swift-http-types"),
                 .product(name: "NewCodable", package: "swift-foundation"),
@@ -32,9 +32,9 @@ let package = Package(
             ]
         ),
         .target(
-            name: "ActorRPCFetch",
+            name: "CovalentRPCFetch",
             dependencies: [
-                "ActorRPC",
+                "CovalentRPC",
                 .product(name: "HTTPTypes", package: "swift-http-types"),
                 .product(name: "JavaScriptKit", package: "JavaScriptKit"),
             ],
@@ -50,8 +50,8 @@ let package = Package(
             ]
         ),
         .testTarget(
-            name: "ActorRPCTests",
-            dependencies: ["ActorRPC"],
+            name: "CovalentRPCTests",
+            dependencies: ["CovalentRPC"],
             swiftSettings: [.enableUpcomingFeature("NonisolatedNonsendingByDefault")]
         ),
     ]

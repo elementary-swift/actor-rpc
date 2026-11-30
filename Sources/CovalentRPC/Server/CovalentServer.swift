@@ -6,7 +6,7 @@ import NewCodable
 /// Hosts services and answers calls to them. Plug ``respond(to:body:)`` into any HTTP server.
 ///
 /// ```swift
-/// var server = RPCServer(basePath: "/rpc")
+/// var server = CovalentServer(basePath: "/rpc")
 /// server.serve(perCall: GreeterActor.init)
 ///
 /// // In the HTTP handler for POST /rpc/*:
@@ -18,20 +18,20 @@ import NewCodable
 /// A call runs in the task that asks for the response, and a stream in the one that sends its
 /// body, so task-locals the host binds (e.g. the signed-in user from its auth middleware) are
 /// visible inside the distributed method.
-public struct RPCServer: Sendable {
+public struct CovalentServer: Sendable {
     private enum Service {
-        case perCall(@Sendable (RPCActorSystem) -> any DistributedActor)
+        case perCall(@Sendable (CovalentActorSystem) -> any DistributedActor)
         case shared(any DistributedActor)
     }
 
-    private let system = RPCActorSystem(transport: nil)
+    private let system = CovalentActorSystem(transport: nil)
     private var services: [RPCActorID: Service] = [:]
     let basePath: String
     let heartbeat: Duration?
     private let onError: @Sendable (any Error) -> Void
 
     /// - Parameters:
-    ///   - basePath: Where the host mounts ActorRPC, e.g. `/rpc`. No trailing slash.
+    ///   - basePath: Where the host mounts CovalentRPC, e.g. `/rpc`. No trailing slash.
     ///   - heartbeat: How often an idle stream sends a `[]` line, so proxies keep it open. `nil` sends none.
     ///   - onError: Sees every error whose details a call hides from its caller.
     public init(
@@ -47,14 +47,14 @@ public struct RPCServer: Sendable {
     /// Serves `S.serviceName` with a new actor for each call, which lives as long as the call.
     ///
     /// Calls run concurrently.
-    public mutating func serve<S: RPCService>(perCall make: @escaping @Sendable (RPCActorSystem) -> S) {
+    public mutating func serve<S: RPCService>(perCall make: @escaping @Sendable (CovalentActorSystem) -> S) {
         register(S.self, .perCall(make))
     }
 
     /// Serves `S.serviceName` with one actor for the life of the server, for state shared between calls.
     ///
     /// Calls run one at a time, as the actor isolates them.
-    public mutating func serve<S: RPCService>(shared make: (RPCActorSystem) -> S) {
+    public mutating func serve<S: RPCService>(shared make: (CovalentActorSystem) -> S) {
         register(S.self, .shared(make(system)))
     }
 
@@ -108,9 +108,9 @@ public struct RPCServer: Sendable {
     }
 }
 
-extension RPCClient {
+extension CovalentClient {
     /// Calls the server's actors in-process, e.g. in tests.
-    public init(server: RPCServer) {
+    public init(server: CovalentServer) {
         self.init(transport: InProcessTransport(server: server))
     }
 }
@@ -126,7 +126,7 @@ private func runtimeName(_ target: UTF8Span) -> String {
 /// Calls a server in the same process, and reads its reply as it would come over HTTP: a value
 /// straight from the encoder's buffer, a stream as the server writes it, heartbeats included.
 struct InProcessTransport: RPCTransport {
-    let server: RPCServer
+    let server: CovalentServer
 
     func call(_ call: sending RPCCall, expecting reply: RPCReplyKind) async throws -> sending any RPCBodyReader & ~Copyable {
         switch await server.reply(to: call) {
@@ -150,7 +150,7 @@ struct InProcessTransport: RPCTransport {
         private let chunks: Channel<[UInt8]>
         private let writer: ScopedTask
 
-        init(_ stream: any RPCEncodedStream, server: RPCServer) {
+        init(_ stream: any RPCEncodedStream, server: CovalentServer) {
             let chunks = Channel<[UInt8]>()
             self.chunks = chunks
             writer = ScopedTask {

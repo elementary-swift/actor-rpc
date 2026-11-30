@@ -32,7 +32,7 @@ public struct RPCHTTPResponse<Reader: RPCBodyReader & ~Copyable>: ~Copyable {
 /// unreachable, is rethrown as is.
 public struct RPCHTTPTransport<Executor: RPCHTTPExecutor>: RPCTransport {
     public struct Options: Sendable {
-        /// Where the server mounts ActorRPC, e.g. `/rpc`. No trailing slash.
+        /// Where the server mounts CovalentRPC, e.g. `/rpc`. No trailing slash.
         public var basePath: String
         /// Runs before every call to set its header fields, e.g. the current `authorization` token.
         public var headerFields: @Sendable (inout HTTPFields) async throws -> Void
@@ -93,7 +93,7 @@ extension RPCError {
         if let error = RPCError(json: body) {
             self = error
         } else {
-            // Not from an RPCServer, e.g. a proxy's error page.
+            // Not from an CovalentServer, e.g. a proxy's error page.
             let page = try? String(copying: UTF8Span(validating: body))
             self.init(Code(status), page ?? "")
         }

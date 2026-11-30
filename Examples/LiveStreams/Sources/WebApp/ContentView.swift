@@ -1,5 +1,5 @@
-import ActorRPC
 import BrowserInterop
+import CovalentRPC
 import ElementaryFlow
 import ElementaryUI
 import NewCodable

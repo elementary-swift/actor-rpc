@@ -1,4 +1,4 @@
-# ActorRPC - Distributed actors over HTTP
+# CovalentRPC - Distributed actors over HTTP
 
 Define your API as a Swift protocol, implement it as a [distributed actor](https://developer.apple.com/documentation/distributed) on the server, and call it from any client. No schema, no codegen.
 
@@ -41,7 +41,7 @@ distributed actor DeepThoughtActor: DeepThought {
 **Browser:** call it.
 
 ```swift
-let deepThought = RPCClient(transport: transport).resolve($DeepThought.self)
+let deepThought = CovalentClient(transport: transport).resolve($DeepThought.self)
 
 let answer = try await deepThought.answer(to: "Life, the Universe and Everything") // 42
 ```
@@ -74,7 +74,7 @@ Over HTTP the values arrive as [JSON Lines](https://jsonlines.org), with a heart
 
 ## Setup
 
-The browser sends calls with `fetch`, from `ActorRPCFetch`:
+The browser sends calls with `fetch`, from `CovalentRPCFetch`:
 
 ```swift
 let transport = RPCHTTPTransport(executor: FetchExecutor(), options: .init(basePath: "/rpc"))
@@ -83,7 +83,7 @@ let transport = RPCHTTPTransport(executor: FetchExecutor(), options: .init(baseP
 The server answers them from your HTTP handler:
 
 ```swift
-var server = RPCServer(basePath: "/rpc")
+var server = CovalentServer(basePath: "/rpc")
 server.serve(perCall: DeepThoughtActor.init)
 
 // In your handler for POST /rpc/*:

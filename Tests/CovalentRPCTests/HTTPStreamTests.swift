@@ -3,7 +3,7 @@ import NewCodable
 import Synchronization
 import Testing
 
-@testable import ActorRPC
+@testable import CovalentRPC
 
 /// Lends its chunks one by one.
 struct ChunkReader: RPCBodyReader {
@@ -33,12 +33,12 @@ struct StaticHTTPExecutor: RPCHTTPExecutor {
 
 /// Runs the server next to the client, connected the way a socket would be.
 final class HTTPLoopback: RPCHTTPExecutor {
-    let server: RPCServer
+    let server: CovalentServer
     /// Splits every write into chunks of this many bytes, to cut lines apart.
     let chunkSize: Int?
     let requests = Mutex<[HTTPRequest]>([])
 
-    init(server: RPCServer, chunkSize: Int? = nil) {
+    init(server: CovalentServer, chunkSize: Int? = nil) {
         self.server = server
         self.chunkSize = chunkSize
     }
@@ -92,7 +92,7 @@ struct Recorded {
 
     var text: String { String(decoding: body, as: UTF8.self) }
 
-    init(_ server: RPCServer, answering request: HTTPRequest, body: Span<UInt8>) async throws {
+    init(_ server: CovalentServer, answering request: HTTPRequest, body: Span<UInt8>) async throws {
         let response = await server.respond(to: request, body: body)
         head = response.head
         var written: [UInt8] = []
@@ -104,14 +104,14 @@ struct Recorded {
 private func streamServer(
     heartbeat: Duration? = .seconds(15),
     stopped: AsyncStream<Void>.Continuation? = nil
-) -> RPCServer {
-    var server = RPCServer(basePath: "/rpc", heartbeat: heartbeat)
+) -> CovalentServer {
+    var server = CovalentServer(basePath: "/rpc", heartbeat: heartbeat)
     server.serve(perCall: { StreamActor(actorSystem: $0, stopped: stopped) })
     return server
 }
 
 private func httpStreams(_ executor: some RPCHTTPExecutor) -> $Streams {
-    RPCClient(transport: RPCHTTPTransport(executor: executor, options: .init(basePath: "/rpc"))).resolve($Streams.self)
+    CovalentClient(transport: RPCHTTPTransport(executor: executor, options: .init(basePath: "/rpc"))).resolve($Streams.self)
 }
 
 /// A request the client sent, kept to send it again.
@@ -137,7 +137,7 @@ private func sent(_ call: (any Streams) async throws -> Void) async throws -> Se
     return try #require(recorder.sent.withLock { $0 })
 }
 
-private func respond(to sent: Sent, server: RPCServer = streamServer()) async throws -> Recorded {
+private func respond(to sent: Sent, server: CovalentServer = streamServer()) async throws -> Recorded {
     try await Recorded(server, answering: sent.request, body: sent.body.span)
 }
 

@@ -3,7 +3,7 @@
 public import HTTPTypes
 import NewCodable
 
-extension RPCServer {
+extension CovalentServer {
     /// Answers a `POST` to `<basePath>/<serviceName>/<target>`. The host sends the response's head,
     /// then its body.
     ///
@@ -32,7 +32,7 @@ extension RPCServer {
     public struct Response: ~Copyable, Sendable {
         fileprivate enum Body: ~Copyable, Sendable {
             case bytes(GrowableEncodingBytes)
-            case stream(any RPCEncodedStream, RPCServer)
+            case stream(any RPCEncodedStream, CovalentServer)
         }
 
         /// The status and header fields.
@@ -44,7 +44,7 @@ extension RPCServer {
             self.body = body
         }
 
-        fileprivate init(_ reply: consuming RPCReply, server: RPCServer) {
+        fileprivate init(_ reply: consuming RPCReply, server: CovalentServer) {
             switch consume reply {
             case .value(let json): self.init(head: .json, body: .bytes(json))
             case .void: self.init(head: .noContent, body: .bytes(GrowableEncodingBytes()))
@@ -89,7 +89,7 @@ extension RPCServer {
     }
 }
 
-extension RPCServer {
+extension CovalentServer {
     /// Waits for the next heartbeat; `nil` sends none.
     var waitForHeartbeat: (@Sendable () async throws -> Void)? {
         heartbeat.map { interval in { @Sendable in try await Task.sleep(for: interval) } }
