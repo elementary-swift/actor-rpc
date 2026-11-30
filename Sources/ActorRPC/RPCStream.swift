@@ -21,15 +21,14 @@ import Synchronization
 /// then reads its values. Cancelling the iterating task, or dropping the stream, cancels the call
 /// on the server.
 ///
-/// A stream, and each of its copies, can be iterated once: iterating it again fails with
-/// ``RPCError/Code/failedPrecondition``.
-///
 /// ```swift
 /// for try await value in try await counter.countdown(from: 3) { print(value) }
 /// ```
 ///
-/// It fails with what the method throws while producing, ``RPCError/Code/cancelled`` when the
-/// iterating task is cancelled, and ``RPCError/Code/unavailable`` when the connection breaks.
+/// A stream, and each of its copies, can be iterated once. It fails with what the method throws
+/// while producing, ``RPCError/Code/cancelled`` when the iterating task is cancelled,
+/// ``RPCError/Code/unavailable`` when the connection breaks, and
+/// ``RPCError/Code/failedPrecondition`` when it is iterated again.
 public struct RPCStream<Element: JSONCodable>: AsyncSequence, Sendable {
     public typealias Failure = RPCError
 
@@ -167,8 +166,7 @@ final class ScopedTask {
     }
 }
 
-/// Hands values from one task to another, in the shape of `AsyncChannel` from
-/// swift-async-algorithms: `send` returns once its value is read. Unlike there, `send` throws
+/// Hands values from one task to another: `send` returns once its value is read, and throws
 /// `CancellationError` once the reader is cancelled, or its task is, so a producer stops.
 final class Channel<Element: Sendable>: Sendable {
     private struct State {

@@ -4,11 +4,11 @@ public import HTTPTypes
 import NewCodable
 
 extension RPCServer {
-    /// Answers a `POST` to `<basePath>/<serviceName>/<target>`. The host sends the head, then
-    /// writes the body.
+    /// Answers a `POST` to `<basePath>/<serviceName>/<target>`. The host sends the response's head,
+    /// then its body.
     ///
     /// - A result is `200` with JSON, or `204` for `Void`.
-    /// - An ``RPCStream`` is `200` with JSON Lines, which run as the body is written, with a
+    /// - An ``RPCStream`` is `200` with JSON Lines, which run as the body is sent, with a
     ///   heartbeat line while no value comes.
     /// - A failure is JSON of its `code` and `message`, with the status that fits the code.
     ///
@@ -27,9 +27,17 @@ extension RPCServer {
         return Response(await reply(to: call), server: self)
     }
 
+    /// The answer to a call: a head for the host to send, and a body it sends with either
+    /// ``streamBody(_:)`` or ``collectedBody``.
     public struct Response: ~Copyable, Sendable {
+        fileprivate enum Body: ~Copyable, Sendable {
+            case bytes(GrowableEncodingBytes)
+            case stream(any RPCEncodedStream, RPCServer)
+        }
+
+        /// The status and header fields.
         public let head: HTTPResponse
-        public let body: Body
+        private let body: Body
 
         private init(head: HTTPResponse, body: consuming Body) {
             self.head = head
@@ -38,58 +46,44 @@ extension RPCServer {
 
         fileprivate init(_ reply: consuming RPCReply, server: RPCServer) {
             switch consume reply {
-            case .value(let json): self.init(head: .json, body: Body(.bytes(json)))
-            case .void: self.init(head: .noContent, body: Body(.bytes(GrowableEncodingBytes())))
-            case .stream(let stream): self.init(head: .stream, body: Body(.stream(stream, server)))
+            case .value(let json): self.init(head: .json, body: .bytes(json))
+            case .void: self.init(head: .noContent, body: .bytes(GrowableEncodingBytes()))
+            case .stream(let stream): self.init(head: .stream, body: .stream(stream, server))
             case .failure(let error): self.init(error)
             }
         }
 
         fileprivate init(_ error: RPCError, status: HTTPResponse.Status? = nil) {
-            self.init(head: .failure(status ?? error.code.status), body: Body(.bytes(error.json)))
+            self.init(head: .failure(status ?? error.code.status), body: .bytes(error.json))
+        }
+
+        /// Lends the body to `chunk`, piece by piece. A stream runs meanwhile, and stops when
+        /// `chunk` throws, e.g. once the client is gone; this rethrows what `chunk` throws.
+        public func streamBody(_ chunk: (Span<UInt8>) async throws -> Void) async throws {
+            switch body {
+            case .bytes(let bytes):
+                guard !bytes.isEmpty else { return }
+                try await chunk(bytes.span)
+            case .stream(let stream, let server):
+                try await stream.write(waitForHeartbeat: server.waitForHeartbeat, callerError: server.callerError(for:), to: chunk)
+            }
         }
 
         /// The whole body at once, for a host that sends a response in one piece, e.g. a Lambda
         /// function behind an API Gateway HTTP API.
         ///
-        /// A stream can't be collected: for one this throws, and stops a debug build. Write its
-        /// body with ``Body/write(_:)`` instead.
+        /// A stream can't be collected: for one this throws, and stops a debug build. Send it with
+        /// ``streamBody(_:)`` instead.
         public var collectedBody: Span<UInt8> {
             @_lifetime(borrow self)
             get throws(RPCError) {
-                switch body.source {
+                switch body {
                 case .bytes(let bytes):
                     return bytes.span
                 case .stream:
                     assertionFailure(RPCError.uncollectableStream.message)
                     throw .uncollectableStream
                 }
-            }
-        }
-    }
-
-    /// A response's body, which the host writes into its own.
-    public struct Body: ~Copyable, Sendable {
-        fileprivate enum Source: ~Copyable, Sendable {
-            case bytes(GrowableEncodingBytes)
-            case stream(any RPCEncodedStream, RPCServer)
-        }
-
-        fileprivate let source: Source
-
-        fileprivate init(_ source: consuming Source) {
-            self.source = source
-        }
-
-        /// Lends the body to `chunk`, piece by piece. A stream runs meanwhile, and stops when
-        /// `chunk` throws, e.g. once the client is gone; this rethrows what `chunk` throws.
-        public func write(_ chunk: (Span<UInt8>) async throws -> Void) async throws {
-            switch source {
-            case .bytes(let bytes):
-                guard !bytes.isEmpty else { return }
-                try await chunk(bytes.span)
-            case .stream(let stream, let server):
-                try await stream.write(waitForHeartbeat: server.waitForHeartbeat, callerError: server.callerError(for:), to: chunk)
             }
         }
     }
@@ -119,7 +113,7 @@ extension RPCError {
     static let malformedPath = Self(.notFound, "The path is not /<serviceName>/<target>.")
     static let uncollectableStream = Self(
         .unimplemented,
-        "The method returns an RPCStream, which can't be collected. Write the body with body.write(_:) instead."
+        "The method returns an RPCStream, which can't be collected. Send it with streamBody(_:) instead."
     )
 }
 

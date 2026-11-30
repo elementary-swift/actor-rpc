@@ -11,11 +11,11 @@ import NewCodable
 ///
 /// // In the HTTP handler for POST /rpc/*:
 /// let response = await server.respond(to: request, body: body)
-/// // Answer with `response.head`, then write the body into the host's:
-/// try await response.body.write { bytes in try await writer.write(bytes) }
+/// // Answer with `response.head`, then stream the body into the host's writer:
+/// try await response.streamBody { bytes in try await writer.write(bytes) }
 /// ```
 ///
-/// A call runs in the task that asks for the response, and a stream in the one that writes its
+/// A call runs in the task that asks for the response, and a stream in the one that sends its
 /// body, so task-locals the host binds (e.g. the signed-in user from its auth middleware) are
 /// visible inside the distributed method.
 public struct RPCServer: Sendable {

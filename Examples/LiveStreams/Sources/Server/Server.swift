@@ -18,7 +18,7 @@ struct LiveServer {
                 status: response.head.status,
                 headers: response.head.headerFields,
                 body: ResponseBody { writer in
-                    try await response.body.write { try await writer.write(ByteBuffer(copying: $0)) }
+                    try await response.streamBody { try await writer.write(ByteBuffer(copying: $0)) }
                     try await writer.finish(nil)
                 }
             )

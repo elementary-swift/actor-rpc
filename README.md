@@ -72,8 +72,6 @@ for try await tick in try await ticker.ticks() { print(tick) }
 
 Over HTTP the values arrive as [JSON Lines](https://jsonlines.org), with a heartbeat line while the stream is idle. Cancelling the iterating task cancels the call on the server; a client that disappears is noticed within a heartbeat or two. A dropped connection fails the stream with `RPCError.Code.unavailable`. See [Examples/LiveStreams](Examples/LiveStreams).
 
-Bodies are lent chunk by chunk as a `Span`, both ways: the client's body reader lends each chunk it reads, and the server's response body lends each chunk to the host's writer. The response sender follows the [Swift HTTP API proposal](https://github.com/apple/swift-http-api-proposal). The executor returns its response instead of lending it, so a stream is read value by value in the iterating task.
-
 ## Setup
 
 The browser sends calls with `fetch`, from `ActorRPCFetch`:
@@ -90,8 +88,8 @@ server.serve(perCall: DeepThoughtActor.init)
 
 // In your handler for POST /rpc/*:
 let response = await server.respond(to: request, body: body)
-// Answer with `response.head`, then write the body into your framework's:
-try await response.body.write { bytes in try await writer.write(bytes) }
+// Answer with `response.head`, then stream the body into your framework's writer:
+try await response.streamBody { bytes in try await writer.write(bytes) }
 ```
 
 A host that sends a response in one piece, e.g. a Lambda function behind an API Gateway HTTP API, takes the whole body at once instead. That throws for a method that returns an `RPCStream`, which such a host can't serve:

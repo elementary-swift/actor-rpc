@@ -116,22 +116,6 @@ extension Generics {
     static var serviceName: String { "generics" }
 }
 
-/// Answers with the server's whole response.
-private final class HTTPLoopback: RPCHTTPExecutor {
-    let server: RPCServer
-    let requests = Mutex<[HTTPRequest]>([])
-
-    init(server: RPCServer) {
-        self.server = server
-    }
-
-    func perform(_ request: HTTPRequest, body: Span<UInt8>) async throws -> sending RPCHTTPResponse<ChunkReader> {
-        requests.withLock { $0.append(request) }
-        let recorded = try await Recorded(server, answering: request, body: body)
-        return RPCHTTPResponse(head: recorded.head, body: ChunkReader([recorded.body]))
-    }
-}
-
 /// A call copied out of `send`, so it can outlive it.
 private struct RecordedCall {
     var actorID: RPCActorID

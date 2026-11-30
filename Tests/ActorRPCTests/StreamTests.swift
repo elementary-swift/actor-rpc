@@ -127,18 +127,18 @@ private func streams(
     return RPCClient(server: server).resolve($Streams.self)
 }
 
-func collect<Element>(_ stream: RPCStream<Element>) async throws(RPCError) -> [Element] {
+func values<Element>(of stream: RPCStream<Element>) async throws(RPCError) -> [Element] {
     var values: [Element] = []
     for try await value in stream { values.append(value) }
     return values
 }
 
 @Test func streamDeliversItsValuesInOrder() async throws {
-    #expect(try await collect(streams().count(to: 5)) == [1, 2, 3, 4, 5])
+    #expect(try await values(of: streams().count(to: 5)) == [1, 2, 3, 4, 5])
 }
 
 @Test func streamCanBeEmpty() async throws {
-    #expect(try await collect(streams().nothing()).isEmpty)
+    #expect(try await values(of: streams().nothing()).isEmpty)
 }
 
 @Test func errorBeforeTheStreamIsThrownByTheCall() async throws {
@@ -164,7 +164,7 @@ func collect<Element>(_ stream: RPCStream<Element>) async throws(RPCError) -> [E
 @Test func otherErrorsMidStreamAreHidden() async throws {
     let seen = Mutex<[String]>([])
     let stream = try await streams { error in seen.withLock { $0.append("\(error)") } }.leak()
-    await #expect(throws: RPCError.opaque) { _ = try await collect(stream) }
+    await #expect(throws: RPCError.opaque) { _ = try await values(of: stream) }
     #expect(seen.withLock { $0 } == ["Hidden()"])
 }
 
@@ -249,16 +249,16 @@ func collect<Element>(_ stream: RPCStream<Element>) async throws(RPCError) -> [E
 
 @Test func iteratingAStreamAgainThrows() async throws {
     let remote = try await streams().count(to: 2)
-    #expect(try await collect(remote) == [1, 2])
-    await #expect(throws: RPCError.iteratedTwice) { _ = try await collect(remote) }
+    #expect(try await values(of: remote) == [1, 2])
+    await #expect(throws: RPCError.iteratedTwice) { _ = try await values(of: remote) }
 
     let local = RPCStream<Int> { write in try await write(1) }
-    #expect(try await collect(local) == [1])
-    await #expect(throws: RPCError.iteratedTwice) { _ = try await collect(local) }
+    #expect(try await values(of: local) == [1])
+    await #expect(throws: RPCError.iteratedTwice) { _ = try await values(of: local) }
 }
 
 @Test func localStreamFailsAsTheCallerWouldSee() async throws {
     let actor = StreamActor(actorSystem: RPCActorSystem(transport: nil))
     let stream = try await actor.fail(after: 1)
-    await #expect(throws: RPCError(.failedPrecondition, "Refused.")) { _ = try await collect(stream) }
+    await #expect(throws: RPCError(.failedPrecondition, "Refused.")) { _ = try await values(of: stream) }
 }
