@@ -1,5 +1,4 @@
 import NewCodable
-import Synchronization
 
 /// How an ``RPCStream`` travels over HTTP, as [JSON Lines](https://jsonlines.org): one JSON value
 /// per line, each ended by `\n`.
@@ -10,8 +9,7 @@ import Synchronization
 /// - `{"code":…,"message":…}`: the stream failed, with the same JSON as a failed call's body
 ///
 /// A stream ends with exactly one `null` or failure line; a body that stops before one means the
-/// connection broke. Any other line fails the stream: a later format would be asked for through
-/// `Accept`, so a reader never meets a line it doesn't know.
+/// connection broke. Any other line fails the stream.
 ///
 /// The server writes each ``JSONLine``, and the client reads them with ``JSONLinesValues``.
 enum JSONLines {
@@ -29,18 +27,17 @@ enum JSONLine<Element: JSONCodable> {
 
 /// A stream's values, read from its JSON Lines as the body arrives. Skips heartbeats, throws what a
 /// failure line says, and ``RPCError/interruptedStream`` for a body that stops before the stream
-/// ends. Can be iterated once.
+/// ends.
 struct JSONLinesValues<Element: JSONCodable>: AsyncSequence, Sendable {
-    private let body: BodySlot
+    /// Taken by the one iteration ``RPCStream`` allows.
+    private let body: Once<any RPCBodyReader & ~Copyable>
 
     init(_ body: consuming sending any RPCBodyReader & ~Copyable) {
-        self.body = BodySlot(body)
+        self.body = Once(body)
     }
 
     func makeAsyncIterator() -> AsyncIterator {
-        guard let body = body.take() else {
-            preconditionFailure("A stream returned by a remote call can be iterated only once.")
-        }
+        guard let body = body.take() else { preconditionFailure("RPCStream iterates its values once.") }
         return AsyncIterator(reader: JSONLinesReader(body))
     }
 
@@ -49,26 +46,6 @@ struct JSONLinesValues<Element: JSONCodable>: AsyncSequence, Sendable {
 
         mutating func next(isolation actor: isolated (any Actor)?) async throws -> Element? {
             try await reader.next(Element.self)
-        }
-    }
-}
-
-/// Holds the body of a stream a call returned, which the stream's copies share, until the stream
-/// is iterated.
-private final class BodySlot: Sendable {
-    private let body: Mutex<(any RPCBodyReader & ~Copyable)?>
-
-    init(_ body: consuming sending any RPCBodyReader & ~Copyable) {
-        self.body = Mutex(body)
-    }
-
-    func take() -> sending (any RPCBodyReader & ~Copyable)? {
-        // `withLock` has to leave the slot in a region of its own. Region checking sees that
-        // when the body is moved out whole, but not through `Optional.take()`.
-        body.withLock { body -> sending (any RPCBodyReader & ~Copyable)? in
-            let taken = consume body
-            body = nil
-            return taken
         }
     }
 }

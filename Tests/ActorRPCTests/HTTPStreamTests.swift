@@ -26,7 +26,7 @@ struct StaticHTTPExecutor: RPCHTTPExecutor {
     var status: HTTPResponse.Status
     var body: String
 
-    func perform(_ request: HTTPRequest, body _: Span<UInt8>) async throws -> RPCHTTPResponse<ChunkReader> {
+    func perform(_ request: HTTPRequest, body _: Span<UInt8>) async throws -> sending RPCHTTPResponse<ChunkReader> {
         RPCHTTPResponse(head: HTTPResponse(status: status), body: ChunkReader([Array(body.utf8)]))
     }
 }
@@ -43,7 +43,7 @@ final class StreamingLoopback: RPCHTTPExecutor {
         self.chunkSize = chunkSize
     }
 
-    func perform(_ request: HTTPRequest, body: Span<UInt8>) async throws -> RPCHTTPResponse<PipeReader> {
+    func perform(_ request: HTTPRequest, body: Span<UInt8>) async throws -> sending RPCHTTPResponse<PipeReader> {
         requests.withLock { $0.append(request) }
         let response = await server.response(to: request, body: body)
         let head = response.head
@@ -124,7 +124,7 @@ private struct Sent {
 private final class RequestRecorder: RPCHTTPExecutor {
     let sent = Mutex<Sent?>(nil)
 
-    func perform(_ request: HTTPRequest, body: Span<UInt8>) async throws -> RPCHTTPResponse<ChunkReader> {
+    func perform(_ request: HTTPRequest, body: Span<UInt8>) async throws -> sending RPCHTTPResponse<ChunkReader> {
         let body = Array(copying: body)
         sent.withLock { $0 = Sent(request: request, body: body) }
         throw CancellationError()

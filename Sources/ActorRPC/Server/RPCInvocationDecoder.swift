@@ -74,9 +74,10 @@ public final class RPCResultHandler: DistributedTargetInvocationResultHandler {
 
     public func onReturn<Success: JSONCodable>(value: Success) async throws {
         #if !hasFeature(Embedded)
-        // The runtime calls this generically, whatever the method returns, so only a cast can
-        // tell a stream apart.
-        if let stream = value as? any RPCEncodedStream {
+        // The runtime calls this generically, with the method's return type, so only a cast can
+        // tell a stream apart. The type is checked first: a cast of the value alone would also
+        // find a stream inside an `Optional`, which the client reads as a value.
+        if Success.self is any RPCEncodedStream.Type, let stream = value as? any RPCEncodedStream {
             reply = .stream(stream)
             return
         }

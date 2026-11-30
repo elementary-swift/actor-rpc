@@ -23,7 +23,7 @@ public struct FetchExecutor: RPCHTTPExecutor {
     public nonisolated(nonsending) func perform(
         _ request: HTTPRequest,
         body: Span<UInt8>
-    ) async throws -> RPCHTTPResponse<BodyReader> {
+    ) async throws -> sending RPCHTTPResponse<BodyReader> {
         let headers = try Headers()
         for field in request.headerFields {
             try headers.append(field.name.rawName, field.value)
@@ -37,7 +37,8 @@ public struct FetchExecutor: RPCHTTPExecutor {
         )
         let fetched = try await abort.onCancel { try await fetch(origin + (request.path ?? ""), options) }
         let head = HTTPResponse(status: HTTPResponse.Status(code: try fetched.status))
-        // Embedded Swift releases a temporary before a call on it, so the stream is held.
+        // JavaScriptKit's glue hands JavaScript the stream's handle, not the stream, so a temporary
+        // can be freed before `getReader` runs. Held across the call until the glue does that itself.
         let stream = try fetched.body
         let reader = try withExtendedLifetime(stream) { try stream?.getReader() }
         return RPCHTTPResponse(head: head, body: BodyReader(reader: reader, abort: abort))

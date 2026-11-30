@@ -9,7 +9,7 @@ public protocol RPCHTTPExecutor: Sendable {
     /// `request` has no scheme or authority; the executor sends it to its server. `body` is
     /// borrowed. Cancelling the task that waits for the head or reads the body aborts the request,
     /// as does releasing the reader before the body ends.
-    func perform(_ request: HTTPRequest, body: Span<UInt8>) async throws -> RPCHTTPResponse<Reader>
+    func perform(_ request: HTTPRequest, body: Span<UInt8>) async throws -> sending RPCHTTPResponse<Reader>
 }
 
 /// A response head and the reader for its body.

@@ -22,6 +22,7 @@ protocol Streams: RPCService {
     distributed func click() async throws
     distributed func slow() async throws -> RPCStream<Int>
     distributed func gaps() async throws -> RPCStream<Int?>
+    distributed func maybe(_ present: Bool) async throws -> RPCStream<Int>?
 }
 
 extension Streams {
@@ -104,6 +105,10 @@ distributed actor StreamActor: Streams {
         RPCStream { write in
             for value in [1, nil, 3] { try await write(value) }
         }
+    }
+
+    distributed func maybe(_ present: Bool) -> RPCStream<Int>? {
+        present ? RPCStream { write in try await write(1) } : nil
     }
 
     private func unsubscribe(_ id: Int) {
@@ -232,4 +237,28 @@ func collect<Element>(_ stream: RPCStream<Element>) async throws(RPCError) -> [E
     try await client.click()
     #expect(try await first.next() == 1)
     #expect(try await second.next() == 1)
+}
+
+@Test func optionalStreamIsAValueThatOnlyNilEncodes() async throws {
+    let seen = Mutex<[String]>([])
+    let streams = streams { error in seen.withLock { $0.append("\(error)") } }
+    #expect(try await streams.maybe(false) == nil)
+    await #expect(throws: RPCError.opaque) { _ = try await streams.maybe(true) }
+    #expect(seen.withLock { $0.count } == 1)
+}
+
+@Test func iteratingAStreamAgainThrows() async throws {
+    let remote = try await streams().count(to: 2)
+    #expect(try await collect(remote) == [1, 2])
+    await #expect(throws: RPCError.iteratedTwice) { _ = try await collect(remote) }
+
+    let local = RPCStream<Int> { write in try await write(1) }
+    #expect(try await collect(local) == [1])
+    await #expect(throws: RPCError.iteratedTwice) { _ = try await collect(local) }
+}
+
+@Test func localStreamFailsAsTheCallerWouldSee() async throws {
+    let actor = StreamActor(actorSystem: RPCActorSystem(transport: nil))
+    let stream = try await actor.fail(after: 1)
+    await #expect(throws: RPCError(.failedPrecondition, "Refused.")) { _ = try await collect(stream) }
 }

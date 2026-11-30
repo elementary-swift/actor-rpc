@@ -125,7 +125,7 @@ private final class HTTPLoopback: RPCHTTPExecutor {
         self.server = server
     }
 
-    func perform(_ request: HTTPRequest, body: Span<UInt8>) async throws -> RPCHTTPResponse<ChunkReader> {
+    func perform(_ request: HTTPRequest, body: Span<UInt8>) async throws -> sending RPCHTTPResponse<ChunkReader> {
         requests.withLock { $0.append(request) }
         let recorded = try await Recorded(server, answering: request, body: body)
         return RPCHTTPResponse(head: recorded.head, body: ChunkReader([recorded.body]))

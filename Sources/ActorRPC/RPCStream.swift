@@ -18,8 +18,11 @@ import Synchronization
 /// ```
 ///
 /// Calling the method makes the call, and throws if it fails before the stream starts. The stream
-/// then reads its values and can be iterated once. Cancelling the iterating task, or dropping the
-/// stream, cancels the call on the server.
+/// then reads its values. Cancelling the iterating task, or dropping the stream, cancels the call
+/// on the server.
+///
+/// A stream, and each of its copies, can be iterated once: iterating it again fails with
+/// ``RPCError/Code/failedPrecondition``.
 ///
 /// ```swift
 /// for try await value in try await counter.countdown(from: 3) { print(value) }
@@ -30,14 +33,14 @@ import Synchronization
 public struct RPCStream<Element: JSONCodable>: AsyncSequence, Sendable {
     public typealias Failure = RPCError
 
-    /// Starts the sequence, and returns what reads its next value.
-    private let start: @Sendable () -> () async throws -> Element?
+    /// Starts the sequence, and returns what reads its next value. Taken by the first iteration.
+    private let start: Once<() -> () async throws -> Element?>
 
     /// A stream of the values of `elements`.
     public init<Elements: AsyncSequence & Sendable>(
         _ elements: Elements
     ) where Elements.Element == Element, Element: SendableMetatype {
-        start = {
+        start = Once {
             var iterator = elements.makeAsyncIterator()
             return { try await iterator.next(isolation: #isolation) }
         }
@@ -51,7 +54,7 @@ public struct RPCStream<Element: JSONCodable>: AsyncSequence, Sendable {
     public init(
         _ produce: @escaping @Sendable (_ write: (Element) async throws -> Void) async throws -> Void
     ) where Element: Sendable {
-        start = {
+        start = Once {
             let channel = Channel<Element>()
             let producer = ScopedTask {
                 do {
@@ -70,7 +73,8 @@ public struct RPCStream<Element: JSONCodable>: AsyncSequence, Sendable {
     }
 
     public func makeAsyncIterator() -> AsyncIterator {
-        AsyncIterator(read: start())
+        guard let start = start.take() else { return AsyncIterator(read: { throw RPCError.iteratedTwice }) }
+        return AsyncIterator(read: start())
     }
 
     public struct AsyncIterator: AsyncIteratorProtocol {
@@ -93,10 +97,11 @@ public struct RPCStream<Element: JSONCodable>: AsyncSequence, Sendable {
     }
 }
 
-/// Only so a distributed method can return it: its values travel apart from the result.
+/// Only so a distributed method can return it: its values travel apart from the result. Anywhere
+/// else, e.g. as an argument or inside an `Optional`, it neither encodes nor decodes.
 extension RPCStream: JSONCodable {
     public func encode(to encoder: inout JSONDirectEncoder) throws(CodingError.Encoding) {
-        try encoder.encodeNil()
+        throw CodingError.Encoding(kind: .unsupportedType(expectedTypeDescription: "RPCStream"))
     }
 
     public static func decode<D: JSONDecoderProtocol & ~Escapable>(
@@ -110,7 +115,12 @@ extension RPCError {
     /// The error a stream fails with: its own, or one that says why it stopped.
     init(streamFailure error: any Error) {
         switch error {
+        #if hasFeature(Embedded)
+        // Embedded Swift can't cast to a protocol, and only calls streams, which fail with this.
         case let error as RPCError: self = error
+        #else
+        case let error as any RPCErrorConvertible: self = error.rpcError
+        #endif
         case is CancellationError: self = .cancelled
         default:
             #if hasFeature(Embedded)
@@ -118,6 +128,28 @@ extension RPCError {
             #else
             self.init(.unavailable, "The stream was interrupted: \(error)")
             #endif
+        }
+    }
+
+    static let iteratedTwice = Self(.failedPrecondition, "A stream can be iterated only once.")
+}
+
+/// A value that the copies of a `Sendable` type share, until one of them takes it.
+final class Once<Value: ~Copyable>: Sendable {
+    private let value: Mutex<Value?>
+
+    init(_ value: consuming sending Value) {
+        self.value = Mutex(value)
+    }
+
+    /// The value the first time, `nil` after.
+    func take() -> sending Value? {
+        // `withLock` has to leave the value in a region of its own. Region checking sees that
+        // when the value is moved out whole, but not through `Optional.take()`.
+        value.withLock { value -> sending Value? in
+            let taken = consume value
+            value = nil
+            return taken
         }
     }
 }

@@ -21,6 +21,9 @@ public enum RPCReplyKind: Sendable {
 }
 
 /// Reads a body chunk by chunk, in the task that reads it.
+///
+/// `next` runs in its caller's isolation, as `chunk` can't leave it: in a module that doesn't
+/// default to that, declare it `nonisolated(nonsending)`.
 public protocol RPCBodyReader: ~Copyable {
     /// Lends the next chunk to `chunk`. Returns `false` once the body has ended. Rethrows what
     /// `chunk` throws.
