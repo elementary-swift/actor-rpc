@@ -1,5 +1,5 @@
-import ActorRPC
-import ActorRPCFetch
+import CovalentRPC
+import CovalentRPCFetch
 import ElementaryUI
 import JavaScriptEventLoop
 import JavaScriptKit
@@ -13,7 +13,7 @@ struct App {
         // /rpc on the page's own origin: Vite forwards it to the server.
         let transport = RPCHTTPTransport(executor: FetchExecutor(), options: .init(basePath: "/rpc"))
 
-        let live = RPCClient(transport: transport).resolve($Live.self)
+        let live = CovalentClient(transport: transport).resolve($Live.self)
         Application(ContentView(live: live))
             .mount(in: .body)
     }

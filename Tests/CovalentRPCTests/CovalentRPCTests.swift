@@ -4,7 +4,7 @@ import NewCodable
 import Synchronization
 import Testing
 
-@testable import ActorRPC
+@testable import CovalentRPC
 
 private enum CallNote {
     @TaskLocal static var current: String?
@@ -76,17 +76,17 @@ extension RPCError.Code {
     fileprivate static let outOfInk = Self(rawValue: "out_of_ink")
 }
 
-/// Its stub, `$ActorRPCTests`, repeats the words of the module's name, which mangles differently.
+/// Its stub, `$CovalentRPCTests`, repeats the words of the module's name, which mangles differently.
 @Resolvable
-protocol ActorRPCTests: RPCService {
+protocol CovalentRPCTests: RPCService {
     distributed func ping() async throws -> String
 }
 
-extension ActorRPCTests {
+extension CovalentRPCTests {
     static var serviceName: String { "tests" }
 }
 
-distributed actor PingActor: ActorRPCTests {
+distributed actor PingActor: CovalentRPCTests {
     distributed func ping() -> String { "pong" }
 }
 
@@ -100,7 +100,7 @@ extension Strangers {
 }
 
 distributed actor Vault {
-    typealias ActorSystem = RPCActorSystem
+    typealias ActorSystem = CovalentActorSystem
 
     private var secret = "secret"
 
@@ -141,18 +141,18 @@ private actor Recorder: RPCTransport {
 private func noteServer(
     basePath: String = "",
     onError: @escaping @Sendable (any Error) -> Void = { _ in }
-) -> RPCServer {
-    var server = RPCServer(basePath: basePath, onError: onError)
+) -> CovalentServer {
+    var server = CovalentServer(basePath: basePath, onError: onError)
     server.serve(perCall: NoteActor.init)
     return server
 }
 
 private func remoteNotes() -> $Notes {
-    RPCClient(server: noteServer()).resolve($Notes.self)
+    CovalentClient(server: noteServer()).resolve($Notes.self)
 }
 
 /// Calls a server in the same process, and copies the value it replies with.
-private func reply(from server: RPCServer, to call: sending RPCCall) async throws -> [UInt8] {
+private func reply(from server: CovalentServer, to call: sending RPCCall) async throws -> [UInt8] {
     var body = try await InProcessTransport(server: server).call(call, expecting: .value)
     var reply: [UInt8] = []
     while try await body.next({ reply += Array(copying: $0) }) {}
@@ -161,7 +161,7 @@ private func reply(from server: RPCServer, to call: sending RPCCall) async throw
 
 private func recordedCall(_ call: (any Notes) async throws -> Void) async throws -> RecordedCall {
     let recorder = Recorder()
-    try? await call(RPCClient(transport: recorder).resolve($Notes.self))
+    try? await call(CovalentClient(transport: recorder).resolve($Notes.self))
     return try #require(await recorder.calls.first)
 }
 
@@ -257,7 +257,7 @@ func stringsRoundTrip(text: String) async throws {
 @Test func otherErrorsAreHiddenFromTheCaller() async throws {
     let seen = Mutex<[String]>([])
     let server = noteServer { error in seen.withLock { $0.append("\(error)") } }
-    let notes = RPCClient(server: server).resolve($Notes.self)
+    let notes = CovalentClient(server: server).resolve($Notes.self)
 
     let error = await #expect(throws: RPCError.self) {
         try await notes.leak()
@@ -321,7 +321,7 @@ func malformedBodyIsAnInvalidArgument(body: String) async throws {
         executor: client,
         options: .init(basePath: "/rpc") { $0[.authorization] = "Bearer x" }
     )
-    let notes = RPCClient(transport: transport).resolve($Notes.self)
+    let notes = CovalentClient(transport: transport).resolve($Notes.self)
     #expect(try await notes.echo("hi") == "hi")
 
     let request = try #require(client.requests.withLock { $0.first })
@@ -334,7 +334,7 @@ func malformedBodyIsAnInvalidArgument(body: String) async throws {
 
 @Test func httpRoundTripKeepsErrors() async throws {
     let transport = RPCHTTPTransport(executor: HTTPLoopback(server: noteServer()))
-    let notes = RPCClient(transport: transport).resolve($Notes.self)
+    let notes = CovalentClient(transport: transport).resolve($Notes.self)
     try await notes.touch()
     await #expect(throws: RPCError(.unauthenticated, "Sign in first.")) { try await notes.deny() }
     await #expect(throws: RPCError(.failedPrecondition, "Rejected.")) { try await notes.reject() }
@@ -411,14 +411,14 @@ func respondAcceptsJSONContentTypes(contentType: String) async throws {
 @Test func undecodableResponseIsInternal() async throws {
     let transport = RPCHTTPTransport(executor: StaticHTTPExecutor(status: .ok, body: "42"))
     await #expect(throws: RPCError.malformedResponse) {
-        _ = try await RPCClient(transport: transport).resolve($Notes.self).echo("hi")
+        _ = try await CovalentClient(transport: transport).resolve($Notes.self).echo("hi")
     }
 }
 
 @Test func plainTextFailureFromAProxyIsKept() async throws {
     let transport = RPCHTTPTransport(executor: StaticHTTPExecutor(status: .badGateway, body: "Upstream down."))
     await #expect(throws: RPCError(.unavailable, "Upstream down.")) {
-        try await RPCClient(transport: transport).resolve($Notes.self).touch()
+        try await CovalentClient(transport: transport).resolve($Notes.self).touch()
     }
 }
 
@@ -437,34 +437,34 @@ func respondAcceptsJSONContentTypes(contentType: String) async throws {
 }
 
 @Test func sharedActorKeepsItsState() async throws {
-    var server = RPCServer()
+    var server = CovalentServer()
     server.serve(shared: NoteActor.init)
-    let notes = RPCClient(server: server).resolve($Notes.self)
+    let notes = CovalentClient(server: server).resolve($Notes.self)
     #expect(try await notes.count() == 1)
     #expect(try await notes.count() == 2)
 }
 
 @Test func stubThatRepeatsTheModulesNameIsServed() async throws {
-    var server = RPCServer()
+    var server = CovalentServer()
     server.serve(perCall: PingActor.init)
-    #expect(try await RPCClient(server: server).resolve($ActorRPCTests.self).ping() == "pong")
+    #expect(try await CovalentClient(server: server).resolve($CovalentRPCTests.self).ping() == "pong")
 }
 
 @Test func methodOfAnotherActorTypeDoesNotRun() async throws {
     // The runtime would run `Vault.open` on a `NoteActor`, reading its memory as a `Vault`.
-    let client = RPCClient(server: noteServer())
+    let client = CovalentClient(server: noteServer())
     let vault = try Vault.resolve(id: RPCActorID(serviceName: "note")!, using: client.system)
     await #expect(throws: RPCError.unsupportedTarget) { _ = try await vault.open() }
 }
 
 @Test func methodOfAProtocolTheActorLacksDoesNotRun() async throws {
-    let strangers = RPCClient(server: noteServer()).resolve($Strangers.self)
+    let strangers = CovalentClient(server: noteServer()).resolve($Strangers.self)
     await #expect(throws: RPCError.mismatchedCall) { _ = try await strangers.knock() }
 }
 
 @Test func genericMethodFailsBeforeItIsSent() async throws {
     let recorder = Recorder()
-    let generics = RPCClient(transport: recorder).resolve($Generics.self)
+    let generics = CovalentClient(transport: recorder).resolve($Generics.self)
     await #expect(throws: RPCError.genericMethod) { _ = try await generics.pick(1) }
     #expect(await recorder.calls.isEmpty)
 }

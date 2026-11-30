@@ -1,4 +1,4 @@
-public import ActorRPC
+public import CovalentRPC
 public import HTTPTypes
 import JavaScriptKit
 

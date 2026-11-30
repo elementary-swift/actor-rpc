@@ -2,7 +2,7 @@ import Distributed
 import Synchronization
 import Testing
 
-@testable import ActorRPC
+@testable import CovalentRPC
 
 private struct Refusal: RPCErrorConvertible, CustomStringConvertible {
     var description: String { "Refused." }
@@ -36,7 +36,7 @@ distributed actor StreamActor: Streams {
     private var subscribers: [Int: AsyncStream<Int>.Continuation] = [:]
     private var nextSubscriber = 0
 
-    init(actorSystem: RPCActorSystem, stopped: AsyncStream<Void>.Continuation? = nil) {
+    init(actorSystem: CovalentActorSystem, stopped: AsyncStream<Void>.Continuation? = nil) {
         self.actorSystem = actorSystem
         self.stopped = stopped
     }
@@ -122,9 +122,9 @@ private func streams(
     stopped: AsyncStream<Void>.Continuation? = nil,
     onError: @escaping @Sendable (any Error) -> Void = { _ in }
 ) -> $Streams {
-    var server = RPCServer(onError: onError)
+    var server = CovalentServer(onError: onError)
     server.serve(perCall: { StreamActor(actorSystem: $0, stopped: stopped) })
-    return RPCClient(server: server).resolve($Streams.self)
+    return CovalentClient(server: server).resolve($Streams.self)
 }
 
 func values<Element>(of stream: RPCStream<Element>) async throws(RPCError) -> [Element] {
@@ -225,9 +225,9 @@ func values<Element>(of stream: RPCStream<Element>) async throws(RPCError) -> [E
 }
 
 @Test func sharedActorFansOutToSubscribers() async throws {
-    var server = RPCServer()
+    var server = CovalentServer()
     server.serve(shared: { StreamActor(actorSystem: $0) })
-    let client = RPCClient(server: server).resolve($Streams.self)
+    let client = CovalentClient(server: server).resolve($Streams.self)
 
     var first = try await client.clicks().makeAsyncIterator()
     var second = try await client.clicks().makeAsyncIterator()
@@ -258,7 +258,7 @@ func values<Element>(of stream: RPCStream<Element>) async throws(RPCError) -> [E
 }
 
 @Test func localStreamFailsAsTheCallerWouldSee() async throws {
-    let actor = StreamActor(actorSystem: RPCActorSystem(transport: nil))
+    let actor = StreamActor(actorSystem: CovalentActorSystem(transport: nil))
     let stream = try await actor.fail(after: 1)
     await #expect(throws: RPCError(.failedPrecondition, "Refused.")) { _ = try await values(of: stream) }
 }

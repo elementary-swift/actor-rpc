@@ -5,7 +5,7 @@ let package = Package(
     name: "elementary-live-streams",
     platforms: [.macOS(.v26)],
     dependencies: [
-        .package(name: "actor-rpc", path: "../.."),
+        .package(name: "covalent-rpc", path: "../.."),
         .package(url: "https://github.com/elementary-swift/elementary-ui.git", from: "0.9.2"),
         .package(url: "https://github.com/elementary-swift/elementary-flow.git", from: "0.1.0"),
         .package(url: "https://github.com/swiftwasm/JavaScriptKit.git", from: "0.62.0"),
@@ -20,7 +20,7 @@ let package = Package(
         .target(
             name: "Shared",
             dependencies: [
-                .product(name: "ActorRPC", package: "actor-rpc"),
+                .product(name: "CovalentRPC", package: "covalent-rpc"),
                 .product(name: "NewCodable", package: "swift-foundation"),
             ]
         ),
@@ -28,8 +28,8 @@ let package = Package(
             name: "WebApp",
             dependencies: [
                 "Shared",
-                .product(name: "ActorRPC", package: "actor-rpc"),
-                .product(name: "ActorRPCFetch", package: "actor-rpc"),
+                .product(name: "CovalentRPC", package: "covalent-rpc"),
+                .product(name: "CovalentRPCFetch", package: "covalent-rpc"),
                 .product(name: "ElementaryUI", package: "elementary-ui"),
                 .product(name: "ElementaryFlow", package: "elementary-flow"),
                 .product(name: "NewCodable", package: "swift-foundation"),
@@ -48,7 +48,7 @@ let package = Package(
             name: "Server",
             dependencies: [
                 "Shared",
-                .product(name: "ActorRPC", package: "actor-rpc"),
+                .product(name: "CovalentRPC", package: "covalent-rpc"),
                 .product(name: "Hummingbird", package: "hummingbird"),
                 .product(name: "Logging", package: "swift-log"),
             ]
@@ -58,7 +58,7 @@ let package = Package(
             dependencies: [
                 "Server",
                 "Shared",
-                .product(name: "ActorRPC", package: "actor-rpc"),
+                .product(name: "CovalentRPC", package: "covalent-rpc"),
             ]
         ),
     ]

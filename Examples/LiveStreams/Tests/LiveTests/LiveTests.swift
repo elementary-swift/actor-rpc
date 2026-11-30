@@ -1,4 +1,4 @@
-import ActorRPC
+import CovalentRPC
 import Distributed
 import Shared
 import Testing
@@ -7,9 +7,9 @@ import Testing
 
 /// A client talking to a fresh server.
 private func live() -> any Live {
-    var server = RPCServer()
+    var server = CovalentServer()
     server.serve(shared: LiveActor.init)
-    return RPCClient(server: server).resolve($Live.self)
+    return CovalentClient(server: server).resolve($Live.self)
 }
 
 @Test func countdownEndsAtZero() async throws {
